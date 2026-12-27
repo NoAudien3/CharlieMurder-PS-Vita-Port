@@ -3,21 +3,17 @@
 A native PlayStation Vita port of **Charlie Murder** (Ska Studios), running the PC version's own
 .NET/XNA code through FNA on a statically compiled Mono runtime, with vitaGL for graphics.
 
-**This repository contains no game files.** No executable, no `Content/` data, no audio and no art from
-the game are included or will be accepted. You need your own copy of Charlie Murder (Steam). The build
+**This repository contains no game files.** You need your own copy of Charlie Murder (Steam). The build
 reads `CharlieMurder.exe` from that copy and patches it locally, and the game's data is copied from it to
-your Vita. Don't upload or share the built VPK or the data folder: they contain the game.
+your Vita.
 
 ## What the port does
 
-- Runs at the Vita's native 960x544 (tested on a PCH-2000). Targets 60 fps; level 1 averages about 55 fps,
-  with dips in heavy combat (the GPU is the limit there).
-- PlayStation button prompts, including the painted buttons on the hell-level sign.
+- Runs at the Vita's native 960x544 (tested on a PCH-2000). Targets 60 fps.
+- PlayStation button prompts.
 - LT/RT (and L3/R3) on the front or back touch surface, switchable in the settings menu.
 - Vita-to-Vita co-op over local Wi-Fi and over the internet (UPnP / NAT-PMP / STUN, UDP 27886).
-- In-game achievements with pop-ups and a list in the main menu.
-- Loading tuned for the memory card: background prefetch and decompression on spare cores, half-size
-  textures where it doesn't show, a background-loaded sound bank and a non-blocking log.
+- In-game achievements with in game pop-ups.
 
 ## Layout
 
