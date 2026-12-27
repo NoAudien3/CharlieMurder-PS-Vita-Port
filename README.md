@@ -82,6 +82,7 @@ and PSVshell at 500 MHz.
    `Content/`). To get PS buttons on the hell-level sign, run `tools/signfix` on your own `hell.xnb`.
 2. Put an `env.txt` in `ux0:data/cmport` (runtime settings; see `scripts/vita-test/env-base.txt`).
 3. Install the VPK with VitaShell and start it from the LiveArea.
+4. Recommended: Cap Unlocker and DMR.
 
 ## Runtime switches (`ux0:data/cmport/env.txt`)
 
