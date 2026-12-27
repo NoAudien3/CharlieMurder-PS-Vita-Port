@@ -94,6 +94,12 @@ texture migration to VRAM), `CM_PRELOAD=0` (no background sound-bank load), `CM_
 load timings), `CM_SAMPLE_AT=n` (game-thread sampling profiler from second n), `CM_GPU_TIMELINE=1`
 (GPU time per scene), `CM_TRACE=1` (frame tracer). `host.c` and the patches list the rest.
 
+## License
+
+The port's own code is under the MIT license (`LICENSE`). The patches in `patches/` are under the
+licenses of the projects they change (Ms-PL for FNA, GPL v3 for vitaGL, zlib or MIT for the others);
+see `licenses/README.md`. Charlie Murder itself isn't in this repository and isn't covered by any of them.
+
 ## Credits
 
 Charlie Murder © Ska Studios. This is an unofficial fan port, not affiliated with or endorsed by
