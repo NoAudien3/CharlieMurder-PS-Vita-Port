@@ -1,0 +1,27 @@
+diff --git a/mojoshader_opengl.c b/mojoshader_opengl.c
+index d4ac441..7706e52 100644
+--- a/mojoshader_opengl.c
++++ b/mojoshader_opengl.c
+@@ -1,3 +1,5 @@
++#include <stdio.h>
++#include <stdlib.h>
+ /**
+  * MojoShader; generate shader programs from bytecode of compiled
+  *  Direct3D shaders.
+@@ -675,6 +677,16 @@ static int impl_GLSL_CompileShader(const MOJOSHADER_parseData *pd, GLuint *s)
+     if (ctx->have_opengl_2)
+     {
+         const GLuint shader = ctx->glCreateShader(shader_type);
++        { /* CM-VITA: CM_DUMP_GLSL=1 writes each generated shader to ux0:data/cmport/glsl/ for offline review */
++            static int cm_dump = -1, cm_n = 0;
++            if (cm_dump < 0) { const char *e = getenv("CM_DUMP_GLSL"); cm_dump = e && e[0] == '1'; }
++            if (cm_dump) {
++                char fn[96]; FILE *df;
++                snprintf(fn, sizeof (fn), "ux0:data/cmport/glsl_%03d_%s.txt", cm_n++, shader_type == GL_VERTEX_SHADER ? "vs" : "ps");
++                df = fopen(fn, "wb");
++                if (df) { fwrite(pd->output, 1, pd->output_len, df); fclose(df); }
++            }
++        }
+         ctx->glShaderSource(shader, 1, (const GLchar**) &pd->output, &codelen);
+         ctx->glCompileShader(shader);
+         ctx->glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);

@@ -1,0 +1,14 @@
+diff --git a/src/SDL2.cs b/src/SDL2.cs
+index ceecdf7..c3e7598 100644
+--- a/src/SDL2.cs
++++ b/src/SDL2.cs
+@@ -498,7 +498,8 @@ namespace SDL2
+ 
+ 		#region SDL_platform.h
+ 
+-		[DllImport(nativeLibName, EntryPoint = "SDL_GetPlatform", CallingConvention = CallingConvention.Cdecl)]
++		/* CM-VITA: the SDL2 binding (used only by games calling SDL2 directly) asks the host, which answers "Linux" */
++		[DllImport(nativeLibName, EntryPoint = "CM_SDL2_GetPlatform", CallingConvention = CallingConvention.Cdecl)]
+ 		private static extern IntPtr INTERNAL_SDL_GetPlatform();
+ 		public static string SDL_GetPlatform()
+ 		{

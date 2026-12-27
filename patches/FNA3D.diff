@@ -1,0 +1,2827 @@
+diff --git a/src/FNA3D.c b/src/FNA3D.c
+index b70bcbb..d8b5dce 100644
+--- a/src/FNA3D.c
++++ b/src/FNA3D.c
+@@ -94,6 +94,13 @@ void FNA3D_LogInfo(const char *fmt, ...)
+ 	va_start(ap, fmt);
+ 	SDL_vsnprintf(msg, sizeof(msg), fmt, ap);
+ 	va_end(ap);
++#ifdef __vita__
++	{
++		extern int CMT_OnRenderThread(void);
++		extern void cm_native_log(const char *msg) __attribute__((weak));
++		if (CMT_OnRenderThread() && cm_native_log) { cm_native_log(msg); return; }
++	}
++#endif
+ 	FNA3D_LogInfoFunc(msg);
+ }
+ 
+@@ -104,6 +111,13 @@ void FNA3D_LogWarn(const char *fmt, ...)
+ 	va_start(ap, fmt);
+ 	SDL_vsnprintf(msg, sizeof(msg), fmt, ap);
+ 	va_end(ap);
++#ifdef __vita__
++	{
++		extern int CMT_OnRenderThread(void);
++		extern void cm_native_log(const char *msg) __attribute__((weak));
++		if (CMT_OnRenderThread() && cm_native_log) { cm_native_log(msg); return; }
++	}
++#endif
+ 	FNA3D_LogWarnFunc(msg);
+ }
+ 
+@@ -114,6 +128,13 @@ void FNA3D_LogError(const char *fmt, ...)
+ 	va_start(ap, fmt);
+ 	SDL_vsnprintf(msg, sizeof(msg), fmt, ap);
+ 	va_end(ap);
++#ifdef __vita__
++	{
++		extern int CMT_OnRenderThread(void);
++		extern void cm_native_log(const char *msg) __attribute__((weak));
++		if (CMT_OnRenderThread() && cm_native_log) { cm_native_log(msg); return; }
++	}
++#endif
+ 	FNA3D_LogErrorFunc(msg);
+ }
+ 
+@@ -230,10 +251,20 @@ FNA3D_Device* FNA3D_CreateDevice(
+ 		return NULL;
+ 	}
+ 
++#ifdef __vita__
++	{
++		extern FNA3D_Device* CMT_Wrap(FNA3D_Device *dev);
++		return CMT_Wrap(drivers[selectedDriver]->CreateDevice(
++			presentationParameters,
++			debugMode
++		));
++	}
++#else
+ 	return drivers[selectedDriver]->CreateDevice(
+ 		presentationParameters,
+ 		debugMode
+ 	);
++#endif
+ }
+ 
+ void FNA3D_DestroyDevice(FNA3D_Device *device)
+@@ -249,6 +280,22 @@ void FNA3D_DestroyDevice(FNA3D_Device *device)
+ 
+ /* Presentation */
+ 
++#ifdef __vita__
++/* CM-VITA: total time spent inside FNA3D draw/state calls (GL submission incl. any GPU waits there) */
++volatile uint64_t CM_fna3d_ns = 0;
++volatile uint32_t CM_fna3d_draws = 0;
++static int cm_timing = -1;
++static int CM_TimingOn(void) { if (cm_timing < 0) { const char *e = SDL_getenv("CM_FNA3D_TIMING"); cm_timing = e && e[0] == '1'; } return cm_timing; }
++#define CM_T0 uint64_t cm_t0 = CM_TimingOn() ? SDL_GetTicksNS() : 0
++#define CM_T1X(i) if (cm_t0) do { uint64_t cm_d = SDL_GetTicksNS() - cm_t0; CM_fna3d_ns += cm_d; CM_fna3d_fn_ns[i] += cm_d; CM_fna3d_fn_n[i]++; } while (0)
++volatile uint64_t CM_fna3d_fn_ns[16];
++volatile uint32_t CM_fna3d_fn_n[16];
++const char *CM_fna3d_fn_names[16] = {"Clear","DrawIndexed","DrawPrims","SetViewport","SetBlend","SetDepthStencil","ApplyRaster","VerifySampler","ApplyVBBindings","SetRenderTargets","SetVBData","SetIBData","SetTechnique","ApplyEffect","BeginPassRestore","EndPassRestore"};
++#else
++#define CM_T0
++#define CM_T1X(i)
++#endif
++
+ void FNA3D_SwapBuffers(
+ 	FNA3D_Device *device,
+ 	FNA3D_Rect *sourceRectangle,
+@@ -282,7 +329,9 @@ void FNA3D_Clear(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->Clear(device->driverData, options, color, depth, stencil);
++	CM_T1X(0);
+ }
+ 
+ void FNA3D_DrawIndexedPrimitives(
+@@ -301,6 +350,10 @@ void FNA3D_DrawIndexedPrimitives(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
++#ifdef __vita__
++	CM_fna3d_draws++;
++#endif
+ 	device->DrawIndexedPrimitives(
+ 		device->driverData,
+ 		primitiveType,
+@@ -312,6 +365,7 @@ void FNA3D_DrawIndexedPrimitives(
+ 		indices,
+ 		indexElementSize
+ 	);
++	CM_T1X(1);
+ }
+ 
+ void FNA3D_DrawInstancedPrimitives(
+@@ -356,12 +410,14 @@ void FNA3D_DrawPrimitives(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->DrawPrimitives(
+ 		device->driverData,
+ 		primitiveType,
+ 		vertexStart,
+ 		primitiveCount
+ 	);
++	CM_T1X(2);
+ }
+ 
+ /* Mutable Render States */
+@@ -373,7 +429,9 @@ void FNA3D_SetViewport(FNA3D_Device *device, FNA3D_Viewport *viewport)
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetViewport(device->driverData, viewport);
++	CM_T1X(3);
+ }
+ 
+ void FNA3D_SetScissorRect(FNA3D_Device *device, FNA3D_Rect *scissor)
+@@ -461,7 +519,9 @@ void FNA3D_SetBlendState(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetBlendState(device->driverData, blendState);
++	CM_T1X(4);
+ }
+ 
+ void FNA3D_SetDepthStencilState(
+@@ -473,7 +533,9 @@ void FNA3D_SetDepthStencilState(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetDepthStencilState(device->driverData, depthStencilState);
++	CM_T1X(5);
+ }
+ 
+ void FNA3D_ApplyRasterizerState(
+@@ -485,7 +547,9 @@ void FNA3D_ApplyRasterizerState(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->ApplyRasterizerState(device->driverData, rasterizerState);
++	CM_T1X(6);
+ }
+ 
+ void FNA3D_VerifySampler(
+@@ -499,7 +563,9 @@ void FNA3D_VerifySampler(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->VerifySampler(device->driverData, index, texture, sampler);
++	CM_T1X(7);
+ }
+ 
+ void FNA3D_VerifyVertexSampler(
+@@ -528,6 +594,7 @@ void FNA3D_ApplyVertexBufferBindings(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->ApplyVertexBufferBindings(
+ 		device->driverData,
+ 		bindings,
+@@ -535,6 +602,7 @@ void FNA3D_ApplyVertexBufferBindings(
+ 		bindingsUpdated,
+ 		baseVertex
+ 	);
++	CM_T1X(8);
+ }
+ 
+ /* Render Targets */
+@@ -552,6 +620,7 @@ void FNA3D_SetRenderTargets(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetRenderTargets(
+ 		device->driverData,
+ 		renderTargets,
+@@ -560,6 +629,7 @@ void FNA3D_SetRenderTargets(
+ 		depthFormat,
+ 		preserveTargetContents
+ 	);
++	CM_T1X(9);
+ }
+ 
+ void FNA3D_ResolveTarget(
+@@ -1095,6 +1165,7 @@ void FNA3D_SetVertexBufferData(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetVertexBufferData(
+ 		device->driverData,
+ 		buffer,
+@@ -1105,6 +1176,7 @@ void FNA3D_SetVertexBufferData(
+ 		vertexStride,
+ 		options
+ 	);
++	CM_T1X(10);
+ }
+ 
+ void FNA3D_GetVertexBufferData(
+@@ -1183,6 +1255,7 @@ void FNA3D_SetIndexBufferData(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetIndexBufferData(
+ 		device->driverData,
+ 		buffer,
+@@ -1191,6 +1264,7 @@ void FNA3D_SetIndexBufferData(
+ 		dataLength,
+ 		options
+ 	);
++	CM_T1X(11);
+ }
+ 
+ void FNA3D_GetIndexBufferData(
+@@ -1288,7 +1362,9 @@ void FNA3D_SetEffectTechnique(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->SetEffectTechnique(device->driverData, effect, technique);
++	CM_T1X(12);
+ }
+ 
+ void FNA3D_ApplyEffect(
+@@ -1302,12 +1378,14 @@ void FNA3D_ApplyEffect(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->ApplyEffect(
+ 		device->driverData,
+ 		effect,
+ 		pass,
+ 		stateChanges
+ 	);
++	CM_T1X(13);
+ }
+ 
+ void FNA3D_BeginPassRestore(
+@@ -1320,11 +1398,13 @@ void FNA3D_BeginPassRestore(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->BeginPassRestore(
+ 		device->driverData,
+ 		effect,
+ 		stateChanges
+ 	);
++	CM_T1X(14);
+ }
+ 
+ void FNA3D_EndPassRestore(
+@@ -1336,7 +1416,9 @@ void FNA3D_EndPassRestore(
+ 	{
+ 		return;
+ 	}
++	CM_T0;
+ 	device->EndPassRestore(device->driverData, effect);
++	CM_T1X(15);
+ }
+ 
+ /* Queries */
+@@ -1570,3 +1652,27 @@ FNA3D_Texture* FNA3D_CreateSysTextureEXT(
+ }
+ 
+ /* vim: set noexpandtab shiftwidth=8 tabstop=8: */
++
++/* CM-VITA: stack probe. Managed probes call cm_probe(id); once the host sets cm_probe_live
++ * (a game thread was started late, i.e. the save writer), the next events are logged with the
++ * address of a local, which tracks the managed caller's stack pointer. */
++#include <stdint.h>
++#include <stdio.h>
++extern void shepherd_vita_native_log (const char *msg);
++volatile int cm_probe_live;
++void cm_probe (int id)
++{
++	volatile int here = 0;
++	static unsigned logged, calls;
++	static char buf [400]; static int bl;
++	if (++calls == 1) shepherd_vita_native_log ("CMPROBE armed");
++	if (!cm_probe_live || logged >= 6000) return;
++	if (id >= 5000 && id % 1000 != 0 && id % 1000 != 999) return;
++	logged++;
++	bl += snprintf (buf + bl, sizeof (buf) - bl, " %d@%x", id, (unsigned) (uintptr_t) &here);
++	if (bl > 330 || id % 1000 == 999) { shepherd_vita_native_log (buf); bl = 0; buf [0] = 0; }
++}
++
++#ifdef __vita__
++#include "FNA3D_CMThread.c"
++#endif
+diff --git a/src/FNA3D_CMThread.c b/src/FNA3D_CMThread.c
+new file mode 100644
+index 0000000..9a2d6d8
+--- /dev/null
++++ b/src/FNA3D_CMThread.c
+@@ -0,0 +1,1539 @@
++/* CM-VITA: threaded FNA3D device (generated by cmport/tools/cmthread/gen.py from template.c; do not edit the output).
++ *
++ * The game thread records FNA3D calls into a ring buffer; a render thread on its own core replays them into the real
++ * (OpenGL/vitaGL) driver, which it owns. Calls that return something (create, get, query) and large uploads run
++ * synchronously on the render thread while the caller waits. At most CMT_MAXLAG frames are queued ahead.
++ *
++ * Effects: FNA writes shader parameters straight into MojoShader's parameter memory, so ApplyEffect copies the numeric
++ * parameter values into the ring; the replay points the parameters at that copy for the duration of the real call.
++ * The state changes an ApplyEffect reports (render/sampler states of the pass) are static per (effect, technique,
++ * pass): the first apply of each runs synchronously and is remembered; later ones fill the caller's struct from the
++ * cache. Effects whose passes pick shaders with preshaders are always applied synchronously.
++ *
++ * CM_RENDER_THREAD=0 turns all of this off. */
++#ifdef __vita__
++#include <psp2/kernel/threadmgr.h>
++#ifndef SCE_KERNEL_CPU_MASK_USER_3
++#define SCE_KERNEL_CPU_MASK_USER_3 0x00080000 /* CapUnlocker */
++#endif
++
++#define CMT_RING (8u << 20)
++#define CMT_BIGDATA (1u << 20)
++#define CMT_MAXLAG 1
++#define CMT_EFFSLOTS 1024
++
++enum {
++	CMT_OP_WRAP = 0, CMT_OP_SYNC, CMT_OP_VBB, CMT_OP_RT, CMT_OP_VBDATA, CMT_OP_IBDATA, CMT_OP_EFFECT, CMT_OP_DISPOSEEFFECT,
++	CMT_OP_SwapBuffers,
++	CMT_OP_Clear,
++	CMT_OP_DrawIndexedPrimitives,
++	CMT_OP_DrawInstancedPrimitives,
++	CMT_OP_DrawPrimitives,
++	CMT_OP_SetViewport,
++	CMT_OP_SetScissorRect,
++	CMT_OP_SetBlendFactor,
++	CMT_OP_SetMultiSampleMask,
++	CMT_OP_SetReferenceStencil,
++	CMT_OP_SetBlendState,
++	CMT_OP_SetDepthStencilState,
++	CMT_OP_ApplyRasterizerState,
++	CMT_OP_VerifySampler,
++	CMT_OP_VerifyVertexSampler,
++	CMT_OP_ResolveTarget,
++	CMT_OP_AddDisposeTexture,
++	CMT_OP_AddDisposeRenderbuffer,
++	CMT_OP_AddDisposeVertexBuffer,
++	CMT_OP_AddDisposeIndexBuffer,
++	CMT_OP_SetEffectTechnique,
++	CMT_OP_EndPassRestore,
++	CMT_OP_AddDisposeQuery,
++	CMT_OP_QueryBegin,
++	CMT_OP_QueryEnd,
++	CMT_OP_COUNT
++};
++static const char *cmt_opnames[] = {"wrap","sync","vbbind","rendertargets","vbdata","ibdata","applyeffect","disposeeffect","SwapBuffers","Clear","DrawIndexedPrimitives","DrawInstancedPrimitives","DrawPrimitives","SetViewport","SetScissorRect","SetBlendFactor","SetMultiSampleMask","SetReferenceStencil","SetBlendState","SetDepthStencilState","ApplyRasterizerState","VerifySampler","VerifyVertexSampler","ResolveTarget","AddDisposeTexture","AddDisposeRenderbuffer","AddDisposeVertexBuffer","AddDisposeIndexBuffer","SetEffectTechnique","EndPassRestore","AddDisposeQuery","QueryBegin","QueryEnd",};
++
++typedef struct CMT_EffCache { const MOJOSHADER_effectTechnique *tech; uint32_t pass; MOJOSHADER_effectStateChanges sc; } CMT_EffCache;
++typedef struct CMT_Eff
++{
++	FNA3D_Effect *h;
++	MOJOSHADER_effect *ed;
++	int nparam, preshader;
++	int *pidx;
++	uint32_t *psz;
++	void **orig;    /* the parameters' own value memory (FNA writes there); the render thread temporarily repoints
++	                 * params[].value.values at a recorded copy, so the game thread must never read that field */
++	uint32_t total;
++	const MOJOSHADER_effectTechnique *tech; /* game-side current technique */
++	MOJOSHADER_effectStateChanges sc;       /* the struct MojoShader writes on the render thread */
++	CMT_EffCache cache[24];
++	int ncache;
++} CMT_Eff;
++
++typedef struct CMT
++{
++	FNA3D_Device real;
++	FNA3D_Renderer *realData;
++	uint8_t *ring;
++	SDL_AtomicInt w, r;               /* monotonic byte counters */
++	uint32_t wlocal, sinceWake;
++	SDL_AtomicInt consWait, prodWait;
++	SDL_AtomicInt swapsQueued, swapsDone;
++	SDL_Mutex *prodLock, *m;
++	SDL_Condition *cv;
++	SceUID thid;
++	volatile int quit;
++	SDL_Window *window;
++	SDL_GLContext context;
++	CMT_Eff *eff[CMT_EFFSLOTS];
++	/* game-side caches of constant getters and shadows of state the game set */
++	FNA3D_SurfaceFormat cache_GetBackbufferSurfaceFormat; int cache_GetBackbufferSurfaceFormat_ok;
++	FNA3D_DepthFormat cache_GetBackbufferDepthFormat; int cache_GetBackbufferDepthFormat_ok;
++	int32_t cache_GetBackbufferMultiSampleCount; int cache_GetBackbufferMultiSampleCount_ok;
++	uint8_t cache_SupportsDXT1; int cache_SupportsDXT1_ok;
++	uint8_t cache_SupportsS3TC; int cache_SupportsS3TC_ok;
++	uint8_t cache_SupportsBC7; int cache_SupportsBC7_ok;
++	uint8_t cache_SupportsHardwareInstancing; int cache_SupportsHardwareInstancing_ok;
++	uint8_t cache_SupportsNoOverwrite; int cache_SupportsNoOverwrite_ok;
++	uint8_t cache_SupportsSRGBRenderTargets; int cache_SupportsSRGBRenderTargets_ok;
++
++	int cache_bbsize_ok, cache_bbw, cache_bbh, cache_slots_ok, cache_tex, cache_vtex;
++	int shadow_msmask_ok, shadow_msmask, shadow_stref_ok, shadow_stref, shadow_bf_ok;
++	FNA3D_Color shadow_bf;
++	/* sync calls by name, for the stats line */
++	const char *syncName[16]; uint32_t syncCount[16];
++	/* stats (game thread) */
++	uint32_t stCmds, stBytes, stSyncs, stEffSync, stEffAsync;
++	uint64_t stSwapWaitNs, stSyncWaitNs, stRenderNs;
++	const char *stLastSync;
++	uint32_t stFrames;
++	uint64_t stT0;
++} CMT;
++
++static CMT *cmt_global;
++volatile int CM_render_thid = -1;
++
++int CMT_OnRenderThread(void) { return cmt_global && sceKernelGetThreadId() == cmt_global->thid; }
++
++/* ---------- ring ---------- */
++
++static void CMT_WaitCv(CMT *P, SDL_AtomicInt *flag, int (*ready)(CMT*))
++{
++	SDL_LockMutex(P->m);
++	SDL_AddAtomicInt(flag, 1);
++	while (!ready(P)) SDL_WaitCondition(P->cv, P->m);
++	SDL_AddAtomicInt(flag, -1);
++	SDL_UnlockMutex(P->m);
++}
++static void CMT_Wake(CMT *P, SDL_AtomicInt *flag)
++{
++	if (SDL_GetAtomicInt(flag))
++	{
++		SDL_LockMutex(P->m);
++		SDL_BroadcastCondition(P->cv);
++		SDL_UnlockMutex(P->m);
++	}
++}
++static uint32_t cmt_need;
++static int CMT_HasSpace(CMT *P) { return (uint32_t) (CMT_RING - (P->wlocal - (uint32_t) SDL_GetAtomicInt(&P->r))) >= cmt_need; }
++
++/* Reserve size payload bytes for op; returns the payload pointer. Producer lock held until CMT_End. */
++static void* CMT_Begin(CMT *P, uint32_t op, uint32_t size)
++{
++	uint32_t need = (8 + size + 7) & ~7u, pos;
++	SDL_LockMutex(P->prodLock);
++	pos = P->wlocal & (CMT_RING - 1);
++	if (pos + need > CMT_RING)
++	{
++		uint32_t skip = CMT_RING - pos;
++		cmt_need = skip;
++		if (!CMT_HasSpace(P)) { SDL_SetAtomicInt(&P->w, (int) P->wlocal); CMT_Wake(P, &P->consWait); CMT_WaitCv(P, &P->prodWait, CMT_HasSpace); }
++		((uint32_t*) (P->ring + pos))[0] = CMT_OP_WRAP;
++		((uint32_t*) (P->ring + pos))[1] = skip;
++		P->wlocal += skip;
++		pos = 0;
++	}
++	cmt_need = need;
++	if (!CMT_HasSpace(P)) { SDL_SetAtomicInt(&P->w, (int) P->wlocal); CMT_Wake(P, &P->consWait); CMT_WaitCv(P, &P->prodWait, CMT_HasSpace); }
++	((uint32_t*) (P->ring + pos))[0] = op;
++	((uint32_t*) (P->ring + pos))[1] = need;
++	P->stCmds++; P->stBytes += need;
++	return P->ring + pos + 8;
++}
++/* The render thread spins for a while when the ring runs dry, so most commands need no wake-up; a sleeping render
++ * thread is woken every CMT_WAKEBATCH commands, at swap, at sync calls and when the ring is full. */
++#define CMT_WAKEBATCH 32
++static void CMT_EndEx(CMT *P, int force)
++{
++	uint32_t pos = P->wlocal & (CMT_RING - 1);
++	P->wlocal += ((uint32_t*) (P->ring + pos))[1];
++	SDL_SetAtomicInt(&P->w, (int) P->wlocal);
++	SDL_UnlockMutex(P->prodLock);
++	if (++P->sinceWake >= CMT_WAKEBATCH || force)
++	{
++		P->sinceWake = 0;
++		CMT_Wake(P, &P->consWait);
++	}
++}
++#define CMT_End(P) CMT_EndEx(P, 0)
++
++/* ---------- sync calls ---------- */
++
++typedef struct { void (*fn)(CMT*, void*); void *arg; SDL_AtomicInt *done; } CMT_SyncCmd;
++static SDL_AtomicInt *cmt_waitdone;
++static int CMT_SyncReady(CMT *P) { (void) P; return SDL_GetAtomicInt(cmt_waitdone) != 0; }
++static void CMT_Sync(CMT *P, void (*fn)(CMT*, void*), void *arg, const char *name)
++{
++	SDL_AtomicInt done;
++	uint64_t t0;
++	CMT_SyncCmd *c;
++	if (CMT_OnRenderThread()) { fn(P, arg); return; } /* re-entrant use from the render thread (logging hooks etc.) */
++	SDL_SetAtomicInt(&done, 0);
++	c = (CMT_SyncCmd*) CMT_Begin(P, CMT_OP_SYNC, sizeof(CMT_SyncCmd));
++	c->fn = fn; c->arg = arg; c->done = &done;
++	t0 = SDL_GetTicksNS();
++	/* keep the producer lock: other threads must not slip commands in before the result is used */
++	{
++		uint32_t pos = P->wlocal & (CMT_RING - 1);
++		P->wlocal += ((uint32_t*) (P->ring + pos))[1];
++		SDL_SetAtomicInt(&P->w, (int) P->wlocal);
++		CMT_Wake(P, &P->consWait);
++		cmt_waitdone = &done;
++		if (!SDL_GetAtomicInt(&done)) CMT_WaitCv(P, &P->prodWait, CMT_SyncReady);
++		SDL_UnlockMutex(P->prodLock);
++	}
++	P->stSyncs++; P->stLastSync = name;
++	{
++		int i;
++		for (i = 0; i < 16 && P->syncName[i] && P->syncName[i] != name; i++);
++		if (i < 16) { P->syncName[i] = name; P->syncCount[i]++; }
++	}
++	P->stSyncWaitNs += SDL_GetTicksNS() - t0;
++}
++
++/* ---------- frame pacing ---------- */
++
++static int CMT_LagOk(CMT *P) { return SDL_GetAtomicInt(&P->swapsQueued) - SDL_GetAtomicInt(&P->swapsDone) < CMT_MAXLAG; }
++static void CMT_ThrottleSwap(CMT *P)
++{
++	if (!CMT_LagOk(P))
++	{
++		uint64_t t0 = SDL_GetTicksNS();
++		CMT_WaitCv(P, &P->prodWait, CMT_LagOk);
++		P->stSwapWaitNs += SDL_GetTicksNS() - t0;
++	}
++	SDL_AddAtomicInt(&P->swapsQueued, 1);
++}
++static void CMT_SwapDone(CMT *P)
++{
++	SDL_AddAtomicInt(&P->swapsDone, 1);
++	CMT_Wake(P, &P->prodWait);
++}
++static uint64_t cmt_render_busy_ns;
++static uint64_t cmt_op_ns[CMT_OP_COUNT]; static uint32_t cmt_op_n[CMT_OP_COUNT];
++static void CMT_FrameStats(CMT *P)
++{
++	uint64_t now = SDL_GetTicksNS();
++	if (!P->stT0) P->stT0 = now;
++	P->stFrames++;
++	if (now - P->stT0 >= 5000000000ull)
++	{
++		double f = P->stFrames;
++		char top[160]; int i, o = 0;
++		top[0] = 0;
++		for (i = 0; i < 16 && P->syncName[i]; i++)
++			if (P->syncCount[i] && o < 140) o += SDL_snprintf(top + o, sizeof(top) - o, " %s:%.2f", P->syncName[i], P->syncCount[i] / f);
++		SDL_memset(P->syncCount, 0, sizeof(P->syncCount));
++		{
++			char ob[300]; int oo = 0, k, best;
++			for (k = 0; k < 6; k++)
++			{
++				int j; best = -1;
++				for (j = 0; j < CMT_OP_COUNT; j++) if (cmt_op_ns[j] && (best < 0 || cmt_op_ns[j] > cmt_op_ns[best])) best = j;
++				if (best < 0) break;
++				oo += SDL_snprintf(ob + oo, sizeof(ob) - oo, " %s %.2f ms (%.0f)", cmt_opnames[best], cmt_op_ns[best] / f / 1e6, cmt_op_n[best] / f);
++				cmt_op_ns[best] = 0;
++			}
++			SDL_memset(cmt_op_ns, 0, sizeof(cmt_op_ns)); SDL_memset(cmt_op_n, 0, sizeof(cmt_op_n));
++			FNA3D_LogInfo("CMTHREAD render thread per frame:%s", ob);
++		}
++		FNA3D_LogInfo("CMTHREAD sync calls per frame:%s", o ? top : " none");
++		FNA3D_LogInfo("CMTHREAD per frame: %.0f cmds %.1f KiB, %.2f syncs (last %s), effect applies %.1f async %.2f sync, game waits: swap %.2f ms sync %.2f ms, render thread busy %.2f ms",
++			P->stCmds / f, P->stBytes / f / 1024.0, P->stSyncs / f, P->stLastSync ? P->stLastSync : "-",
++			P->stEffAsync / f, P->stEffSync / f, P->stSwapWaitNs / f / 1e6, P->stSyncWaitNs / f / 1e6,
++			cmt_render_busy_ns / f / 1e6);
++		P->stCmds = P->stBytes = P->stSyncs = P->stEffSync = P->stEffAsync = 0;
++		P->stSwapWaitNs = P->stSyncWaitNs = 0; cmt_render_busy_ns = 0;
++		P->stFrames = 0; P->stT0 = now;
++	}
++}
++
++/* ---------- effects ---------- */
++
++static uint32_t CMT_Hash(const void *p) { return (uint32_t) (((uintptr_t) p >> 3) * 2654435761u) & (CMT_EFFSLOTS - 1); }
++static CMT_Eff* CMT_EffFind(CMT *P, FNA3D_Effect *h)
++{
++	uint32_t i = CMT_Hash(h), k;
++	for (k = 0; k < CMT_EFFSLOTS; k++, i = (i + 1) & (CMT_EFFSLOTS - 1))
++	{
++		if (P->eff[i] == NULL) return NULL;
++		if (P->eff[i] != (CMT_Eff*) 1 && P->eff[i]->h == h) return P->eff[i];
++	}
++	return NULL;
++}
++static void CMT_EffAdd(CMT *P, FNA3D_Effect *h, MOJOSHADER_effect *ed)
++{
++	CMT_Eff *e;
++	uint32_t i, k;
++	int p, n = 0;
++	if (h == NULL || ed == NULL) return;
++	e = (CMT_Eff*) SDL_calloc(1, sizeof(CMT_Eff));
++	e->h = h; e->ed = ed; e->tech = ed->current_technique;
++	e->pidx = (int*) SDL_calloc(ed->param_count + 1, sizeof(int));
++	e->psz = (uint32_t*) SDL_calloc(ed->param_count + 1, sizeof(uint32_t));
++	e->orig = (void**) SDL_calloc(ed->param_count + 1, sizeof(void*));
++	for (p = 0; p < ed->param_count; p++)
++	{
++		const MOJOSHADER_effectValue *v = &ed->params[p].value;
++		if (	(v->type.parameter_type == MOJOSHADER_SYMTYPE_BOOL ||
++			 v->type.parameter_type == MOJOSHADER_SYMTYPE_INT ||
++			 v->type.parameter_type == MOJOSHADER_SYMTYPE_FLOAT) &&
++			v->value_count > 0 && v->values != NULL	)
++		{
++			e->pidx[n] = p; e->psz[n] = v->value_count * 4; e->orig[n] = v->values; e->total += e->psz[n]; n++;
++		}
++	}
++	e->nparam = n;
++	for (p = 0; p < ed->object_count; p++)
++	{
++		const MOJOSHADER_effectObject *o = &ed->objects[p];
++		if ((o->type == MOJOSHADER_SYMTYPE_VERTEXSHADER || o->type == MOJOSHADER_SYMTYPE_PIXELSHADER) && o->shader.is_preshader)
++			e->preshader = 1;
++	}
++	FNA3D_LogInfo("CMTHREAD effect %p: %d params (%d numeric, %u bytes), %d techniques, preshaders %s",
++		(void*) h, ed->param_count, n, e->total, ed->technique_count, e->preshader ? "yes (sync apply)" : "no");
++	i = CMT_Hash(h);
++	for (k = 0; k < CMT_EFFSLOTS; k++, i = (i + 1) & (CMT_EFFSLOTS - 1))
++		if (P->eff[i] == NULL || P->eff[i] == (CMT_Eff*) 1) { P->eff[i] = e; return; }
++	FNA3D_LogWarn("CMTHREAD effect table full; effect %p applies synchronously", (void*) h);
++	SDL_free(e->pidx); SDL_free(e->psz); SDL_free(e->orig); SDL_free(e);
++}
++static CMT_Eff* CMT_EffRemove(CMT *P, FNA3D_Effect *h)
++{
++	uint32_t i = CMT_Hash(h), k;
++	for (k = 0; k < CMT_EFFSLOTS; k++, i = (i + 1) & (CMT_EFFSLOTS - 1))
++	{
++		if (P->eff[i] == NULL) return NULL;
++		if (P->eff[i] != (CMT_Eff*) 1 && P->eff[i]->h == h) { CMT_Eff *e = P->eff[i]; P->eff[i] = (CMT_Eff*) 1; return e; }
++	}
++	return NULL;
++}
++
++typedef struct { FNA3D_Effect *h; CMT_Eff *e; uint32_t pass; MOJOSHADER_effectStateChanges *sc; } CMT_S_Apply;
++static void CMT_SR_Apply(CMT *P, void *v)
++{
++	CMT_S_Apply *a = (CMT_S_Apply*) v;
++	P->real.ApplyEffect(P->realData, a->h, a->pass, a->e ? &a->e->sc : a->sc);
++}
++typedef struct { FNA3D_Effect *h; CMT_Eff *e; uint32_t pass, nbytes; } CMT_A_Apply; /* followed by the parameter values */
++static void CMT_R_Apply(CMT *P, void *v)
++{
++	CMT_A_Apply *a = (CMT_A_Apply*) v;
++	CMT_Eff *e = a->e;
++	uint8_t *data = (uint8_t*) (a + 1);
++	void *saved[64];
++	void **sv = e->nparam <= 64 ? saved : (void**) SDL_malloc(e->nparam * sizeof(void*));
++	int k;
++	for (k = 0; k < e->nparam; k++)
++	{
++		MOJOSHADER_effectValue *val = &e->ed->params[e->pidx[k]].value;
++		(void) sv; val->values = data; data += e->psz[k];
++	}
++	P->real.ApplyEffect(P->realData, a->h, a->pass, &e->sc);
++	for (k = 0; k < e->nparam; k++) e->ed->params[e->pidx[k]].value.values = e->orig[k];
++	if (sv != saved) SDL_free(sv);
++}
++static void CMT_ApplyEffect(FNA3D_Renderer *driverData, FNA3D_Effect *effect, uint32_t pass, MOJOSHADER_effectStateChanges *stateChanges)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_Eff *e = CMT_EffFind(P, effect);
++	int c;
++	static int syncEff = -1;
++	if (syncEff < 0) { const char *v = SDL_getenv("CM_CMT_SYNC_EFFECTS"); syncEff = v && v[0] == '1'; }
++	if (e != NULL && !e->preshader && !syncEff)
++	{
++		for (c = 0; c < e->ncache; c++)
++			if (e->cache[c].tech == e->tech && e->cache[c].pass == pass) break;
++		if (c < e->ncache)
++		{
++			CMT_A_Apply *a = (CMT_A_Apply*) CMT_Begin(P, CMT_OP_EFFECT, sizeof(CMT_A_Apply) + e->total);
++			uint8_t *dst = (uint8_t*) (a + 1);
++			int k;
++			a->h = effect; a->e = e; a->pass = pass; a->nbytes = e->total;
++			for (k = 0; k < e->nparam; k++)
++			{
++				SDL_memcpy(dst, e->orig[k], e->psz[k]);
++				dst += e->psz[k];
++			}
++			CMT_End(P);
++			if (stateChanges) *stateChanges = e->cache[c].sc;
++			P->stEffAsync++;
++			return;
++		}
++	}
++	{
++		CMT_S_Apply s;
++		s.h = effect; s.e = e; s.pass = pass; s.sc = stateChanges;
++		CMT_Sync(P, CMT_SR_Apply, &s, "ApplyEffect");
++		P->stEffSync++;
++		if (e != NULL)
++		{
++			if (stateChanges) *stateChanges = e->sc;
++			if (!e->preshader && e->ncache < (int) SDL_arraysize(e->cache))
++			{
++				e->cache[e->ncache].tech = e->tech; e->cache[e->ncache].pass = pass; e->cache[e->ncache].sc = e->sc;
++				e->ncache++;
++			}
++		}
++	}
++}
++
++typedef struct { FNA3D_Effect *h; CMT_Eff *e; MOJOSHADER_effectStateChanges *sc; } CMT_S_BPR;
++static void CMT_SR_BPR(CMT *P, void *v)
++{
++	CMT_S_BPR *a = (CMT_S_BPR*) v;
++	P->real.BeginPassRestore(P->realData, a->h, a->e ? &a->e->sc : a->sc);
++}
++static void CMT_BeginPassRestore(FNA3D_Renderer *driverData, FNA3D_Effect *effect, MOJOSHADER_effectStateChanges *stateChanges)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_BPR s;
++	s.h = effect; s.e = CMT_EffFind(P, effect); s.sc = stateChanges;
++	CMT_Sync(P, CMT_SR_BPR, &s, "BeginPassRestore");
++	if (s.e && stateChanges) *stateChanges = s.e->sc;
++}
++
++typedef struct { uint8_t *code; uint32_t len; FNA3D_Effect *src; FNA3D_Effect **effect; MOJOSHADER_effect **result; } CMT_S_CE;
++static void CMT_SR_Create(CMT *P, void *v) { CMT_S_CE *a = (CMT_S_CE*) v; P->real.CreateEffect(P->realData, a->code, a->len, a->effect, a->result); }
++static void CMT_SR_Clone(CMT *P, void *v) { CMT_S_CE *a = (CMT_S_CE*) v; P->real.CloneEffect(P->realData, a->src, a->effect, a->result); }
++static void CMT_CreateEffect(FNA3D_Renderer *driverData, uint8_t *effectCode, uint32_t effectCodeLength, FNA3D_Effect **effect, MOJOSHADER_effect **result)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CE s; SDL_zero(s);
++	s.code = effectCode; s.len = effectCodeLength; s.effect = effect; s.result = result;
++	CMT_Sync(P, CMT_SR_Create, &s, "CreateEffect");
++	CMT_EffAdd(P, *effect, *result);
++}
++static void CMT_CloneEffect(FNA3D_Renderer *driverData, FNA3D_Effect *cloneSource, FNA3D_Effect **effect, MOJOSHADER_effect **result)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CE s; SDL_zero(s);
++	s.src = cloneSource; s.effect = effect; s.result = result;
++	CMT_Sync(P, CMT_SR_Clone, &s, "CloneEffect");
++	CMT_EffAdd(P, *effect, *result);
++}
++typedef struct { FNA3D_Effect *h; CMT_Eff *e; } CMT_A_DisposeEffect;
++static void CMT_R_DisposeEffect(CMT *P, void *v)
++{
++	CMT_A_DisposeEffect *a = (CMT_A_DisposeEffect*) v;
++	P->real.AddDisposeEffect(P->realData, a->h);
++	if (a->e) { SDL_free(a->e->pidx); SDL_free(a->e->psz); SDL_free(a->e->orig); SDL_free(a->e); }
++}
++static void CMT_AddDisposeEffect(FNA3D_Renderer *driverData, FNA3D_Effect *effect)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_Eff *e = CMT_EffRemove(P, effect);
++	CMT_A_DisposeEffect *a = (CMT_A_DisposeEffect*) CMT_Begin(P, CMT_OP_DISPOSEEFFECT, sizeof(CMT_A_DisposeEffect));
++	a->h = effect; a->e = e;
++	CMT_End(P);
++}
++
++/* ---------- data-carrying calls ---------- */
++
++typedef struct { int32_t num; uint8_t updated; int32_t baseVertex; } CMT_A_VBB; /* + bindings + elements */
++static void CMT_ApplyVertexBufferBindings(FNA3D_Renderer *driverData, FNA3D_VertexBufferBinding *bindings, int32_t numBindings, uint8_t bindingsUpdated, int32_t baseVertex)
++{
++	CMT *P = (CMT*) driverData;
++	uint32_t sz = sizeof(CMT_A_VBB) + numBindings * sizeof(FNA3D_VertexBufferBinding), i;
++	CMT_A_VBB *a;
++	FNA3D_VertexBufferBinding *b;
++	uint8_t *el;
++	for (i = 0; i < (uint32_t) numBindings; i++) sz += bindings[i].vertexDeclaration.elementCount * sizeof(FNA3D_VertexElement);
++	a = (CMT_A_VBB*) CMT_Begin(P, CMT_OP_VBB, sz);
++	a->num = numBindings; a->updated = bindingsUpdated; a->baseVertex = baseVertex;
++	b = (FNA3D_VertexBufferBinding*) (a + 1);
++	SDL_memcpy(b, bindings, numBindings * sizeof(FNA3D_VertexBufferBinding));
++	el = (uint8_t*) (b + numBindings);
++	for (i = 0; i < (uint32_t) numBindings; i++)
++	{
++		uint32_t n = bindings[i].vertexDeclaration.elementCount * sizeof(FNA3D_VertexElement);
++		SDL_memcpy(el, bindings[i].vertexDeclaration.elements, n);
++		el += n;
++	}
++	CMT_End(P);
++}
++static void CMT_R_VBB(CMT *P, void *v)
++{
++	CMT_A_VBB *a = (CMT_A_VBB*) v;
++	FNA3D_VertexBufferBinding *b = (FNA3D_VertexBufferBinding*) (a + 1);
++	uint8_t *el = (uint8_t*) (b + a->num);
++	int32_t i;
++	for (i = 0; i < a->num; i++)
++	{
++		b[i].vertexDeclaration.elements = (FNA3D_VertexElement*) el;
++		el += b[i].vertexDeclaration.elementCount * sizeof(FNA3D_VertexElement);
++	}
++	P->real.ApplyVertexBufferBindings(P->realData, b, a->num, a->updated, a->baseVertex);
++}
++
++typedef struct { int32_t num; FNA3D_Renderbuffer *ds; FNA3D_DepthFormat fmt; uint8_t preserve; } CMT_A_RT; /* + bindings */
++static void CMT_SetRenderTargets(FNA3D_Renderer *driverData, FNA3D_RenderTargetBinding *renderTargets, int32_t numRenderTargets, FNA3D_Renderbuffer *depthStencilBuffer, FNA3D_DepthFormat depthFormat, uint8_t preserveTargetContents)
++{
++	CMT *P = (CMT*) driverData;
++	int32_t n = renderTargets ? numRenderTargets : 0;
++	CMT_A_RT *a = (CMT_A_RT*) CMT_Begin(P, CMT_OP_RT, sizeof(CMT_A_RT) + n * sizeof(FNA3D_RenderTargetBinding));
++	a->num = renderTargets ? numRenderTargets : -1; a->ds = depthStencilBuffer; a->fmt = depthFormat; a->preserve = preserveTargetContents;
++	if (n) SDL_memcpy(a + 1, renderTargets, n * sizeof(FNA3D_RenderTargetBinding));
++	CMT_End(P);
++}
++static void CMT_R_RT(CMT *P, void *v)
++{
++	CMT_A_RT *a = (CMT_A_RT*) v;
++	P->real.SetRenderTargets(P->realData, a->num < 0 ? NULL : (FNA3D_RenderTargetBinding*) (a + 1), a->num < 0 ? 0 : a->num, a->ds, a->fmt, a->preserve);
++}
++
++typedef struct { FNA3D_Buffer *b; int32_t off, count, esize, stride, len; FNA3D_SetDataOptions opt; void *data; } CMT_A_BufData;
++/* CM_CMT_SYNC_DATA=1 (diagnostics): buffer uploads run synchronously from the caller's memory */
++static int CMT_SyncData(void) { static int v = -1; if (v < 0) { const char *e = SDL_getenv("CM_CMT_SYNC_DATA"); v = e && e[0] == '1'; } return v; }
++static void CMT_SR_VBData(CMT *P, void *v) { CMT_A_BufData *a = (CMT_A_BufData*) v; P->real.SetVertexBufferData(P->realData, a->b, a->off, a->data, a->count, a->esize, a->stride, a->opt); }
++static void CMT_SR_IBData(CMT *P, void *v) { CMT_A_BufData *a = (CMT_A_BufData*) v; P->real.SetIndexBufferData(P->realData, a->b, a->off, a->data, a->len, a->opt); }
++static void CMT_SetVertexBufferData(FNA3D_Renderer *driverData, FNA3D_Buffer *buffer, int32_t offsetInBytes, void* data, int32_t elementCount, int32_t elementSizeInBytes, int32_t vertexStride, FNA3D_SetDataOptions options)
++{
++	CMT *P = (CMT*) driverData;
++	uint32_t len = (uint32_t) (elementCount * vertexStride);
++	CMT_A_BufData s, *a;
++	s.b = buffer; s.off = offsetInBytes; s.count = elementCount; s.esize = elementSizeInBytes; s.stride = vertexStride; s.len = len; s.opt = options; s.data = data;
++	if (len > CMT_BIGDATA || CMT_SyncData()) { CMT_Sync(P, CMT_SR_VBData, &s, "SetVertexBufferData(big)"); return; }
++	a = (CMT_A_BufData*) CMT_Begin(P, CMT_OP_VBDATA, sizeof(CMT_A_BufData) + len);
++	*a = s; a->data = NULL;
++	SDL_memcpy(a + 1, data, len);
++	CMT_End(P);
++}
++static void CMT_SetIndexBufferData(FNA3D_Renderer *driverData, FNA3D_Buffer *buffer, int32_t offsetInBytes, void* data, int32_t dataLength, FNA3D_SetDataOptions options)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_BufData s, *a;
++	SDL_zero(s);
++	s.b = buffer; s.off = offsetInBytes; s.len = dataLength; s.opt = options; s.data = data;
++	if ((uint32_t) dataLength > CMT_BIGDATA || CMT_SyncData()) { CMT_Sync(P, CMT_SR_IBData, &s, "SetIndexBufferData(big)"); return; }
++	a = (CMT_A_BufData*) CMT_Begin(P, CMT_OP_IBDATA, sizeof(CMT_A_BufData) + dataLength);
++	*a = s; a->data = NULL;
++	SDL_memcpy(a + 1, data, dataLength);
++	CMT_End(P);
++}
++static void CMT_R_VBData(CMT *P, void *v) { CMT_A_BufData *a = (CMT_A_BufData*) v; a->data = a + 1; CMT_SR_VBData(P, a); }
++static void CMT_R_IBData(CMT *P, void *v) { CMT_A_BufData *a = (CMT_A_BufData*) v; a->data = a + 1; CMT_SR_IBData(P, a); }
++
++/* ---------- generated stubs ---------- */
++
++typedef struct { FNA3D_Rect sourceRectangle; uint8_t h_sourceRectangle; FNA3D_Rect destinationRectangle; uint8_t h_destinationRectangle; void* overrideWindowHandle; int32_t cm_pad; } CMT_A_SwapBuffers;
++static void CMT_SwapBuffers(FNA3D_Renderer *driverData, FNA3D_Rect* sourceRectangle, FNA3D_Rect* destinationRectangle, void* overrideWindowHandle)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_ThrottleSwap(P);
++	CMT_A_SwapBuffers *a = (CMT_A_SwapBuffers*) CMT_Begin(P, CMT_OP_SwapBuffers, sizeof(CMT_A_SwapBuffers));
++	a->h_sourceRectangle = (sourceRectangle != NULL); if (sourceRectangle) a->sourceRectangle = *sourceRectangle;
++	a->h_destinationRectangle = (destinationRectangle != NULL); if (destinationRectangle) a->destinationRectangle = *destinationRectangle;
++	a->overrideWindowHandle = overrideWindowHandle;
++	CMT_EndEx(P, 1);
++	CMT_FrameStats(P);
++}
++static void CMT_R_SwapBuffers(CMT *P, void *v) { CMT_A_SwapBuffers *a = (CMT_A_SwapBuffers*) v; P->real.SwapBuffers(P->realData, (a->h_sourceRectangle ? &a->sourceRectangle : NULL), (a->h_destinationRectangle ? &a->destinationRectangle : NULL), a->overrideWindowHandle); CMT_SwapDone(P); }
++typedef struct { FNA3D_ClearOptions options; FNA3D_Vec4 color; uint8_t h_color; float depth; int32_t stencil; int32_t cm_pad; } CMT_A_Clear;
++static void CMT_Clear(FNA3D_Renderer *driverData, FNA3D_ClearOptions options, FNA3D_Vec4* color, float depth, int32_t stencil)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_Clear *a = (CMT_A_Clear*) CMT_Begin(P, CMT_OP_Clear, sizeof(CMT_A_Clear));
++	a->options = options;
++	a->h_color = (color != NULL); if (color) a->color = *color;
++	a->depth = depth;
++	a->stencil = stencil;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_Clear(CMT *P, void *v) { CMT_A_Clear *a = (CMT_A_Clear*) v; P->real.Clear(P->realData, a->options, (a->h_color ? &a->color : NULL), a->depth, a->stencil); }
++typedef struct { FNA3D_PrimitiveType primitiveType; int32_t baseVertex; int32_t minVertexIndex; int32_t numVertices; int32_t startIndex; int32_t primitiveCount; FNA3D_Buffer* indices; FNA3D_IndexElementSize indexElementSize; int32_t cm_pad; } CMT_A_DrawIndexedPrimitives;
++static void CMT_DrawIndexedPrimitives(FNA3D_Renderer *driverData, FNA3D_PrimitiveType primitiveType, int32_t baseVertex, int32_t minVertexIndex, int32_t numVertices, int32_t startIndex, int32_t primitiveCount, FNA3D_Buffer* indices, FNA3D_IndexElementSize indexElementSize)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_DrawIndexedPrimitives *a = (CMT_A_DrawIndexedPrimitives*) CMT_Begin(P, CMT_OP_DrawIndexedPrimitives, sizeof(CMT_A_DrawIndexedPrimitives));
++	a->primitiveType = primitiveType;
++	a->baseVertex = baseVertex;
++	a->minVertexIndex = minVertexIndex;
++	a->numVertices = numVertices;
++	a->startIndex = startIndex;
++	a->primitiveCount = primitiveCount;
++	a->indices = indices;
++	a->indexElementSize = indexElementSize;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_DrawIndexedPrimitives(CMT *P, void *v) { CMT_A_DrawIndexedPrimitives *a = (CMT_A_DrawIndexedPrimitives*) v; P->real.DrawIndexedPrimitives(P->realData, a->primitiveType, a->baseVertex, a->minVertexIndex, a->numVertices, a->startIndex, a->primitiveCount, a->indices, a->indexElementSize); }
++typedef struct { FNA3D_PrimitiveType primitiveType; int32_t baseVertex; int32_t minVertexIndex; int32_t numVertices; int32_t startIndex; int32_t primitiveCount; int32_t instanceCount; FNA3D_Buffer* indices; FNA3D_IndexElementSize indexElementSize; int32_t cm_pad; } CMT_A_DrawInstancedPrimitives;
++static void CMT_DrawInstancedPrimitives(FNA3D_Renderer *driverData, FNA3D_PrimitiveType primitiveType, int32_t baseVertex, int32_t minVertexIndex, int32_t numVertices, int32_t startIndex, int32_t primitiveCount, int32_t instanceCount, FNA3D_Buffer* indices, FNA3D_IndexElementSize indexElementSize)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_DrawInstancedPrimitives *a = (CMT_A_DrawInstancedPrimitives*) CMT_Begin(P, CMT_OP_DrawInstancedPrimitives, sizeof(CMT_A_DrawInstancedPrimitives));
++	a->primitiveType = primitiveType;
++	a->baseVertex = baseVertex;
++	a->minVertexIndex = minVertexIndex;
++	a->numVertices = numVertices;
++	a->startIndex = startIndex;
++	a->primitiveCount = primitiveCount;
++	a->instanceCount = instanceCount;
++	a->indices = indices;
++	a->indexElementSize = indexElementSize;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_DrawInstancedPrimitives(CMT *P, void *v) { CMT_A_DrawInstancedPrimitives *a = (CMT_A_DrawInstancedPrimitives*) v; P->real.DrawInstancedPrimitives(P->realData, a->primitiveType, a->baseVertex, a->minVertexIndex, a->numVertices, a->startIndex, a->primitiveCount, a->instanceCount, a->indices, a->indexElementSize); }
++typedef struct { FNA3D_PrimitiveType primitiveType; int32_t vertexStart; int32_t primitiveCount; int32_t cm_pad; } CMT_A_DrawPrimitives;
++static void CMT_DrawPrimitives(FNA3D_Renderer *driverData, FNA3D_PrimitiveType primitiveType, int32_t vertexStart, int32_t primitiveCount)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_DrawPrimitives *a = (CMT_A_DrawPrimitives*) CMT_Begin(P, CMT_OP_DrawPrimitives, sizeof(CMT_A_DrawPrimitives));
++	a->primitiveType = primitiveType;
++	a->vertexStart = vertexStart;
++	a->primitiveCount = primitiveCount;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_DrawPrimitives(CMT *P, void *v) { CMT_A_DrawPrimitives *a = (CMT_A_DrawPrimitives*) v; P->real.DrawPrimitives(P->realData, a->primitiveType, a->vertexStart, a->primitiveCount); }
++typedef struct { FNA3D_Viewport viewport; uint8_t h_viewport; int32_t cm_pad; } CMT_A_SetViewport;
++static void CMT_SetViewport(FNA3D_Renderer *driverData, FNA3D_Viewport* viewport)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_SetViewport *a = (CMT_A_SetViewport*) CMT_Begin(P, CMT_OP_SetViewport, sizeof(CMT_A_SetViewport));
++	a->h_viewport = (viewport != NULL); if (viewport) a->viewport = *viewport;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetViewport(CMT *P, void *v) { CMT_A_SetViewport *a = (CMT_A_SetViewport*) v; P->real.SetViewport(P->realData, (a->h_viewport ? &a->viewport : NULL)); }
++typedef struct { FNA3D_Rect scissor; uint8_t h_scissor; int32_t cm_pad; } CMT_A_SetScissorRect;
++static void CMT_SetScissorRect(FNA3D_Renderer *driverData, FNA3D_Rect* scissor)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_SetScissorRect *a = (CMT_A_SetScissorRect*) CMT_Begin(P, CMT_OP_SetScissorRect, sizeof(CMT_A_SetScissorRect));
++	a->h_scissor = (scissor != NULL); if (scissor) a->scissor = *scissor;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetScissorRect(CMT *P, void *v) { CMT_A_SetScissorRect *a = (CMT_A_SetScissorRect*) v; P->real.SetScissorRect(P->realData, (a->h_scissor ? &a->scissor : NULL)); }
++typedef struct { FNA3D_Color* blendFactor;  int32_t cm_pad; } CMT_S_GetBlendFactor;
++static void CMT_SR_GetBlendFactor(CMT *P, void *v) { CMT_S_GetBlendFactor *a = (CMT_S_GetBlendFactor*) v; P->real.GetBlendFactor(P->realData, a->blendFactor); }
++static void CMT_GetBlendFactor(FNA3D_Renderer *driverData, FNA3D_Color* blendFactor)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetBlendFactor a;
++	SDL_zero(a);
++	a.blendFactor = blendFactor;
++	if (P->shadow_bf_ok) { *blendFactor = P->shadow_bf; return; }
++	CMT_Sync(P, CMT_SR_GetBlendFactor, &a, "GetBlendFactor");
++	P->shadow_bf = *blendFactor; P->shadow_bf_ok = 1;
++}
++typedef struct { FNA3D_Color blendFactor; uint8_t h_blendFactor; int32_t cm_pad; } CMT_A_SetBlendFactor;
++static void CMT_SetBlendFactor(FNA3D_Renderer *driverData, FNA3D_Color* blendFactor)
++{
++	CMT *P = (CMT*) driverData;
++	if (blendFactor) { P->shadow_bf = *blendFactor; P->shadow_bf_ok = 1; }
++	CMT_A_SetBlendFactor *a = (CMT_A_SetBlendFactor*) CMT_Begin(P, CMT_OP_SetBlendFactor, sizeof(CMT_A_SetBlendFactor));
++	a->h_blendFactor = (blendFactor != NULL); if (blendFactor) a->blendFactor = *blendFactor;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetBlendFactor(CMT *P, void *v) { CMT_A_SetBlendFactor *a = (CMT_A_SetBlendFactor*) v; P->real.SetBlendFactor(P->realData, (a->h_blendFactor ? &a->blendFactor : NULL)); }
++typedef struct {  int32_t ret; int32_t cm_pad; } CMT_S_GetMultiSampleMask;
++static void CMT_SR_GetMultiSampleMask(CMT *P, void *v) { CMT_S_GetMultiSampleMask *a = (CMT_S_GetMultiSampleMask*) v; a->ret = P->real.GetMultiSampleMask(P->realData); }
++static int32_t CMT_GetMultiSampleMask(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetMultiSampleMask a;
++	SDL_zero(a);
++	if (P->shadow_msmask_ok) return P->shadow_msmask;
++	CMT_Sync(P, CMT_SR_GetMultiSampleMask, &a, "GetMultiSampleMask");
++	P->shadow_msmask = a.ret; P->shadow_msmask_ok = 1;
++	return a.ret;
++}
++typedef struct { int32_t mask; int32_t cm_pad; } CMT_A_SetMultiSampleMask;
++static void CMT_SetMultiSampleMask(FNA3D_Renderer *driverData, int32_t mask)
++{
++	CMT *P = (CMT*) driverData;
++	P->shadow_msmask = mask; P->shadow_msmask_ok = 1;
++	CMT_A_SetMultiSampleMask *a = (CMT_A_SetMultiSampleMask*) CMT_Begin(P, CMT_OP_SetMultiSampleMask, sizeof(CMT_A_SetMultiSampleMask));
++	a->mask = mask;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetMultiSampleMask(CMT *P, void *v) { CMT_A_SetMultiSampleMask *a = (CMT_A_SetMultiSampleMask*) v; P->real.SetMultiSampleMask(P->realData, a->mask); }
++typedef struct {  int32_t ret; int32_t cm_pad; } CMT_S_GetReferenceStencil;
++static void CMT_SR_GetReferenceStencil(CMT *P, void *v) { CMT_S_GetReferenceStencil *a = (CMT_S_GetReferenceStencil*) v; a->ret = P->real.GetReferenceStencil(P->realData); }
++static int32_t CMT_GetReferenceStencil(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetReferenceStencil a;
++	SDL_zero(a);
++	if (P->shadow_stref_ok) return P->shadow_stref;
++	CMT_Sync(P, CMT_SR_GetReferenceStencil, &a, "GetReferenceStencil");
++	P->shadow_stref = a.ret; P->shadow_stref_ok = 1;
++	return a.ret;
++}
++typedef struct { int32_t ref; int32_t cm_pad; } CMT_A_SetReferenceStencil;
++static void CMT_SetReferenceStencil(FNA3D_Renderer *driverData, int32_t ref)
++{
++	CMT *P = (CMT*) driverData;
++	P->shadow_stref = ref; P->shadow_stref_ok = 1;
++	CMT_A_SetReferenceStencil *a = (CMT_A_SetReferenceStencil*) CMT_Begin(P, CMT_OP_SetReferenceStencil, sizeof(CMT_A_SetReferenceStencil));
++	a->ref = ref;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetReferenceStencil(CMT *P, void *v) { CMT_A_SetReferenceStencil *a = (CMT_A_SetReferenceStencil*) v; P->real.SetReferenceStencil(P->realData, a->ref); }
++typedef struct { FNA3D_BlendState blendState; uint8_t h_blendState; int32_t cm_pad; } CMT_A_SetBlendState;
++static void CMT_SetBlendState(FNA3D_Renderer *driverData, FNA3D_BlendState* blendState)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_SetBlendState *a = (CMT_A_SetBlendState*) CMT_Begin(P, CMT_OP_SetBlendState, sizeof(CMT_A_SetBlendState));
++	a->h_blendState = (blendState != NULL); if (blendState) a->blendState = *blendState;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetBlendState(CMT *P, void *v) { CMT_A_SetBlendState *a = (CMT_A_SetBlendState*) v; P->real.SetBlendState(P->realData, (a->h_blendState ? &a->blendState : NULL)); }
++typedef struct { FNA3D_DepthStencilState depthStencilState; uint8_t h_depthStencilState; int32_t cm_pad; } CMT_A_SetDepthStencilState;
++static void CMT_SetDepthStencilState(FNA3D_Renderer *driverData, FNA3D_DepthStencilState* depthStencilState)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_SetDepthStencilState *a = (CMT_A_SetDepthStencilState*) CMT_Begin(P, CMT_OP_SetDepthStencilState, sizeof(CMT_A_SetDepthStencilState));
++	a->h_depthStencilState = (depthStencilState != NULL); if (depthStencilState) a->depthStencilState = *depthStencilState;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetDepthStencilState(CMT *P, void *v) { CMT_A_SetDepthStencilState *a = (CMT_A_SetDepthStencilState*) v; P->real.SetDepthStencilState(P->realData, (a->h_depthStencilState ? &a->depthStencilState : NULL)); }
++typedef struct { FNA3D_RasterizerState rasterizerState; uint8_t h_rasterizerState; int32_t cm_pad; } CMT_A_ApplyRasterizerState;
++static void CMT_ApplyRasterizerState(FNA3D_Renderer *driverData, FNA3D_RasterizerState* rasterizerState)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_ApplyRasterizerState *a = (CMT_A_ApplyRasterizerState*) CMT_Begin(P, CMT_OP_ApplyRasterizerState, sizeof(CMT_A_ApplyRasterizerState));
++	a->h_rasterizerState = (rasterizerState != NULL); if (rasterizerState) a->rasterizerState = *rasterizerState;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_ApplyRasterizerState(CMT *P, void *v) { CMT_A_ApplyRasterizerState *a = (CMT_A_ApplyRasterizerState*) v; P->real.ApplyRasterizerState(P->realData, (a->h_rasterizerState ? &a->rasterizerState : NULL)); }
++typedef struct { int32_t index; FNA3D_Texture* texture; FNA3D_SamplerState sampler; uint8_t h_sampler; int32_t cm_pad; } CMT_A_VerifySampler;
++static void CMT_VerifySampler(FNA3D_Renderer *driverData, int32_t index, FNA3D_Texture* texture, FNA3D_SamplerState* sampler)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_VerifySampler *a = (CMT_A_VerifySampler*) CMT_Begin(P, CMT_OP_VerifySampler, sizeof(CMT_A_VerifySampler));
++	a->index = index;
++	a->texture = texture;
++	a->h_sampler = (sampler != NULL); if (sampler) a->sampler = *sampler;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_VerifySampler(CMT *P, void *v) { CMT_A_VerifySampler *a = (CMT_A_VerifySampler*) v; P->real.VerifySampler(P->realData, a->index, a->texture, (a->h_sampler ? &a->sampler : NULL)); }
++typedef struct { int32_t index; FNA3D_Texture* texture; FNA3D_SamplerState sampler; uint8_t h_sampler; int32_t cm_pad; } CMT_A_VerifyVertexSampler;
++static void CMT_VerifyVertexSampler(FNA3D_Renderer *driverData, int32_t index, FNA3D_Texture* texture, FNA3D_SamplerState* sampler)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_VerifyVertexSampler *a = (CMT_A_VerifyVertexSampler*) CMT_Begin(P, CMT_OP_VerifyVertexSampler, sizeof(CMT_A_VerifyVertexSampler));
++	a->index = index;
++	a->texture = texture;
++	a->h_sampler = (sampler != NULL); if (sampler) a->sampler = *sampler;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_VerifyVertexSampler(CMT *P, void *v) { CMT_A_VerifyVertexSampler *a = (CMT_A_VerifyVertexSampler*) v; P->real.VerifyVertexSampler(P->realData, a->index, a->texture, (a->h_sampler ? &a->sampler : NULL)); }
++typedef struct { FNA3D_RenderTargetBinding target; uint8_t h_target; int32_t cm_pad; } CMT_A_ResolveTarget;
++static void CMT_ResolveTarget(FNA3D_Renderer *driverData, FNA3D_RenderTargetBinding* target)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_ResolveTarget *a = (CMT_A_ResolveTarget*) CMT_Begin(P, CMT_OP_ResolveTarget, sizeof(CMT_A_ResolveTarget));
++	a->h_target = (target != NULL); if (target) a->target = *target;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_ResolveTarget(CMT *P, void *v) { CMT_A_ResolveTarget *a = (CMT_A_ResolveTarget*) v; P->real.ResolveTarget(P->realData, (a->h_target ? &a->target : NULL)); }
++typedef struct { int32_t x; int32_t y; int32_t w; int32_t h; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_ReadBackbuffer;
++static void CMT_SR_ReadBackbuffer(CMT *P, void *v) { CMT_S_ReadBackbuffer *a = (CMT_S_ReadBackbuffer*) v; P->real.ReadBackbuffer(P->realData, a->x, a->y, a->w, a->h, a->data, a->dataLength); }
++static void CMT_ReadBackbuffer(FNA3D_Renderer *driverData, int32_t x, int32_t y, int32_t w, int32_t h, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_ReadBackbuffer a;
++	SDL_zero(a);
++	a.x = x;
++	a.y = y;
++	a.w = w;
++	a.h = h;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_ReadBackbuffer, &a, "ReadBackbuffer");
++}
++typedef struct { int32_t* w; int32_t* h;  int32_t cm_pad; } CMT_S_GetBackbufferSize;
++static void CMT_SR_GetBackbufferSize(CMT *P, void *v) { CMT_S_GetBackbufferSize *a = (CMT_S_GetBackbufferSize*) v; P->real.GetBackbufferSize(P->realData, a->w, a->h); }
++static void CMT_GetBackbufferSize(FNA3D_Renderer *driverData, int32_t* w, int32_t* h)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetBackbufferSize a;
++	SDL_zero(a);
++	a.w = w;
++	a.h = h;
++	if (P->cache_bbsize_ok) { *w = P->cache_bbw; *h = P->cache_bbh; return; }
++	CMT_Sync(P, CMT_SR_GetBackbufferSize, &a, "GetBackbufferSize");
++	P->cache_bbw = *w; P->cache_bbh = *h; P->cache_bbsize_ok = 1;
++}
++typedef struct {  FNA3D_SurfaceFormat ret; int32_t cm_pad; } CMT_S_GetBackbufferSurfaceFormat;
++static void CMT_SR_GetBackbufferSurfaceFormat(CMT *P, void *v) { CMT_S_GetBackbufferSurfaceFormat *a = (CMT_S_GetBackbufferSurfaceFormat*) v; a->ret = P->real.GetBackbufferSurfaceFormat(P->realData); }
++static FNA3D_SurfaceFormat CMT_GetBackbufferSurfaceFormat(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetBackbufferSurfaceFormat a;
++	SDL_zero(a);
++	if (P->cache_GetBackbufferSurfaceFormat_ok) return P->cache_GetBackbufferSurfaceFormat;
++	CMT_Sync(P, CMT_SR_GetBackbufferSurfaceFormat, &a, "GetBackbufferSurfaceFormat");
++	P->cache_GetBackbufferSurfaceFormat = a.ret; P->cache_GetBackbufferSurfaceFormat_ok = 1;
++	return a.ret;
++}
++typedef struct {  FNA3D_DepthFormat ret; int32_t cm_pad; } CMT_S_GetBackbufferDepthFormat;
++static void CMT_SR_GetBackbufferDepthFormat(CMT *P, void *v) { CMT_S_GetBackbufferDepthFormat *a = (CMT_S_GetBackbufferDepthFormat*) v; a->ret = P->real.GetBackbufferDepthFormat(P->realData); }
++static FNA3D_DepthFormat CMT_GetBackbufferDepthFormat(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetBackbufferDepthFormat a;
++	SDL_zero(a);
++	if (P->cache_GetBackbufferDepthFormat_ok) return P->cache_GetBackbufferDepthFormat;
++	CMT_Sync(P, CMT_SR_GetBackbufferDepthFormat, &a, "GetBackbufferDepthFormat");
++	P->cache_GetBackbufferDepthFormat = a.ret; P->cache_GetBackbufferDepthFormat_ok = 1;
++	return a.ret;
++}
++typedef struct {  int32_t ret; int32_t cm_pad; } CMT_S_GetBackbufferMultiSampleCount;
++static void CMT_SR_GetBackbufferMultiSampleCount(CMT *P, void *v) { CMT_S_GetBackbufferMultiSampleCount *a = (CMT_S_GetBackbufferMultiSampleCount*) v; a->ret = P->real.GetBackbufferMultiSampleCount(P->realData); }
++static int32_t CMT_GetBackbufferMultiSampleCount(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetBackbufferMultiSampleCount a;
++	SDL_zero(a);
++	if (P->cache_GetBackbufferMultiSampleCount_ok) return P->cache_GetBackbufferMultiSampleCount;
++	CMT_Sync(P, CMT_SR_GetBackbufferMultiSampleCount, &a, "GetBackbufferMultiSampleCount");
++	P->cache_GetBackbufferMultiSampleCount = a.ret; P->cache_GetBackbufferMultiSampleCount_ok = 1;
++	return a.ret;
++}
++typedef struct { FNA3D_SurfaceFormat format; int32_t width; int32_t height; int32_t levelCount; uint8_t isRenderTarget; FNA3D_Texture* ret; int32_t cm_pad; } CMT_S_CreateTexture2D;
++static void CMT_SR_CreateTexture2D(CMT *P, void *v) { CMT_S_CreateTexture2D *a = (CMT_S_CreateTexture2D*) v; a->ret = P->real.CreateTexture2D(P->realData, a->format, a->width, a->height, a->levelCount, a->isRenderTarget); }
++static FNA3D_Texture* CMT_CreateTexture2D(FNA3D_Renderer *driverData, FNA3D_SurfaceFormat format, int32_t width, int32_t height, int32_t levelCount, uint8_t isRenderTarget)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CreateTexture2D a;
++	SDL_zero(a);
++	a.format = format;
++	a.width = width;
++	a.height = height;
++	a.levelCount = levelCount;
++	a.isRenderTarget = isRenderTarget;
++	CMT_Sync(P, CMT_SR_CreateTexture2D, &a, "CreateTexture2D");
++	return a.ret;
++}
++typedef struct { FNA3D_SurfaceFormat format; int32_t width; int32_t height; int32_t depth; int32_t levelCount; FNA3D_Texture* ret; int32_t cm_pad; } CMT_S_CreateTexture3D;
++static void CMT_SR_CreateTexture3D(CMT *P, void *v) { CMT_S_CreateTexture3D *a = (CMT_S_CreateTexture3D*) v; a->ret = P->real.CreateTexture3D(P->realData, a->format, a->width, a->height, a->depth, a->levelCount); }
++static FNA3D_Texture* CMT_CreateTexture3D(FNA3D_Renderer *driverData, FNA3D_SurfaceFormat format, int32_t width, int32_t height, int32_t depth, int32_t levelCount)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CreateTexture3D a;
++	SDL_zero(a);
++	a.format = format;
++	a.width = width;
++	a.height = height;
++	a.depth = depth;
++	a.levelCount = levelCount;
++	CMT_Sync(P, CMT_SR_CreateTexture3D, &a, "CreateTexture3D");
++	return a.ret;
++}
++typedef struct { FNA3D_SurfaceFormat format; int32_t size; int32_t levelCount; uint8_t isRenderTarget; FNA3D_Texture* ret; int32_t cm_pad; } CMT_S_CreateTextureCube;
++static void CMT_SR_CreateTextureCube(CMT *P, void *v) { CMT_S_CreateTextureCube *a = (CMT_S_CreateTextureCube*) v; a->ret = P->real.CreateTextureCube(P->realData, a->format, a->size, a->levelCount, a->isRenderTarget); }
++static FNA3D_Texture* CMT_CreateTextureCube(FNA3D_Renderer *driverData, FNA3D_SurfaceFormat format, int32_t size, int32_t levelCount, uint8_t isRenderTarget)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CreateTextureCube a;
++	SDL_zero(a);
++	a.format = format;
++	a.size = size;
++	a.levelCount = levelCount;
++	a.isRenderTarget = isRenderTarget;
++	CMT_Sync(P, CMT_SR_CreateTextureCube, &a, "CreateTextureCube");
++	return a.ret;
++}
++typedef struct { FNA3D_Texture* texture; int32_t cm_pad; } CMT_A_AddDisposeTexture;
++static void CMT_AddDisposeTexture(FNA3D_Renderer *driverData, FNA3D_Texture* texture)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_AddDisposeTexture *a = (CMT_A_AddDisposeTexture*) CMT_Begin(P, CMT_OP_AddDisposeTexture, sizeof(CMT_A_AddDisposeTexture));
++	a->texture = texture;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_AddDisposeTexture(CMT *P, void *v) { CMT_A_AddDisposeTexture *a = (CMT_A_AddDisposeTexture*) v; P->real.AddDisposeTexture(P->realData, a->texture); }
++typedef struct { FNA3D_Texture* texture; int32_t x; int32_t y; int32_t w; int32_t h; int32_t level; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_SetTextureData2D;
++static void CMT_SR_SetTextureData2D(CMT *P, void *v) { CMT_S_SetTextureData2D *a = (CMT_S_SetTextureData2D*) v; P->real.SetTextureData2D(P->realData, a->texture, a->x, a->y, a->w, a->h, a->level, a->data, a->dataLength); }
++static void CMT_SetTextureData2D(FNA3D_Renderer *driverData, FNA3D_Texture* texture, int32_t x, int32_t y, int32_t w, int32_t h, int32_t level, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SetTextureData2D a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.x = x;
++	a.y = y;
++	a.w = w;
++	a.h = h;
++	a.level = level;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_SetTextureData2D, &a, "SetTextureData2D");
++}
++typedef struct { FNA3D_Texture* texture; int32_t x; int32_t y; int32_t z; int32_t w; int32_t h; int32_t d; int32_t level; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_SetTextureData3D;
++static void CMT_SR_SetTextureData3D(CMT *P, void *v) { CMT_S_SetTextureData3D *a = (CMT_S_SetTextureData3D*) v; P->real.SetTextureData3D(P->realData, a->texture, a->x, a->y, a->z, a->w, a->h, a->d, a->level, a->data, a->dataLength); }
++static void CMT_SetTextureData3D(FNA3D_Renderer *driverData, FNA3D_Texture* texture, int32_t x, int32_t y, int32_t z, int32_t w, int32_t h, int32_t d, int32_t level, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SetTextureData3D a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.x = x;
++	a.y = y;
++	a.z = z;
++	a.w = w;
++	a.h = h;
++	a.d = d;
++	a.level = level;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_SetTextureData3D, &a, "SetTextureData3D");
++}
++typedef struct { FNA3D_Texture* texture; int32_t x; int32_t y; int32_t w; int32_t h; FNA3D_CubeMapFace cubeMapFace; int32_t level; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_SetTextureDataCube;
++static void CMT_SR_SetTextureDataCube(CMT *P, void *v) { CMT_S_SetTextureDataCube *a = (CMT_S_SetTextureDataCube*) v; P->real.SetTextureDataCube(P->realData, a->texture, a->x, a->y, a->w, a->h, a->cubeMapFace, a->level, a->data, a->dataLength); }
++static void CMT_SetTextureDataCube(FNA3D_Renderer *driverData, FNA3D_Texture* texture, int32_t x, int32_t y, int32_t w, int32_t h, FNA3D_CubeMapFace cubeMapFace, int32_t level, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SetTextureDataCube a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.x = x;
++	a.y = y;
++	a.w = w;
++	a.h = h;
++	a.cubeMapFace = cubeMapFace;
++	a.level = level;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_SetTextureDataCube, &a, "SetTextureDataCube");
++}
++typedef struct { FNA3D_Texture* y; FNA3D_Texture* u; FNA3D_Texture* v; int32_t yWidth; int32_t yHeight; int32_t uvWidth; int32_t uvHeight; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_SetTextureDataYUV;
++static void CMT_SR_SetTextureDataYUV(CMT *P, void *v) { CMT_S_SetTextureDataYUV *a = (CMT_S_SetTextureDataYUV*) v; P->real.SetTextureDataYUV(P->realData, a->y, a->u, a->v, a->yWidth, a->yHeight, a->uvWidth, a->uvHeight, a->data, a->dataLength); }
++static void CMT_SetTextureDataYUV(FNA3D_Renderer *driverData, FNA3D_Texture* y, FNA3D_Texture* u, FNA3D_Texture* v, int32_t yWidth, int32_t yHeight, int32_t uvWidth, int32_t uvHeight, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SetTextureDataYUV a;
++	SDL_zero(a);
++	a.y = y;
++	a.u = u;
++	a.v = v;
++	a.yWidth = yWidth;
++	a.yHeight = yHeight;
++	a.uvWidth = uvWidth;
++	a.uvHeight = uvHeight;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_SetTextureDataYUV, &a, "SetTextureDataYUV");
++}
++typedef struct { FNA3D_Texture* texture; int32_t x; int32_t y; int32_t w; int32_t h; int32_t level; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_GetTextureData2D;
++static void CMT_SR_GetTextureData2D(CMT *P, void *v) { CMT_S_GetTextureData2D *a = (CMT_S_GetTextureData2D*) v; P->real.GetTextureData2D(P->realData, a->texture, a->x, a->y, a->w, a->h, a->level, a->data, a->dataLength); }
++static void CMT_GetTextureData2D(FNA3D_Renderer *driverData, FNA3D_Texture* texture, int32_t x, int32_t y, int32_t w, int32_t h, int32_t level, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetTextureData2D a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.x = x;
++	a.y = y;
++	a.w = w;
++	a.h = h;
++	a.level = level;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_GetTextureData2D, &a, "GetTextureData2D");
++}
++typedef struct { FNA3D_Texture* texture; int32_t x; int32_t y; int32_t z; int32_t w; int32_t h; int32_t d; int32_t level; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_GetTextureData3D;
++static void CMT_SR_GetTextureData3D(CMT *P, void *v) { CMT_S_GetTextureData3D *a = (CMT_S_GetTextureData3D*) v; P->real.GetTextureData3D(P->realData, a->texture, a->x, a->y, a->z, a->w, a->h, a->d, a->level, a->data, a->dataLength); }
++static void CMT_GetTextureData3D(FNA3D_Renderer *driverData, FNA3D_Texture* texture, int32_t x, int32_t y, int32_t z, int32_t w, int32_t h, int32_t d, int32_t level, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetTextureData3D a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.x = x;
++	a.y = y;
++	a.z = z;
++	a.w = w;
++	a.h = h;
++	a.d = d;
++	a.level = level;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_GetTextureData3D, &a, "GetTextureData3D");
++}
++typedef struct { FNA3D_Texture* texture; int32_t x; int32_t y; int32_t w; int32_t h; FNA3D_CubeMapFace cubeMapFace; int32_t level; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_GetTextureDataCube;
++static void CMT_SR_GetTextureDataCube(CMT *P, void *v) { CMT_S_GetTextureDataCube *a = (CMT_S_GetTextureDataCube*) v; P->real.GetTextureDataCube(P->realData, a->texture, a->x, a->y, a->w, a->h, a->cubeMapFace, a->level, a->data, a->dataLength); }
++static void CMT_GetTextureDataCube(FNA3D_Renderer *driverData, FNA3D_Texture* texture, int32_t x, int32_t y, int32_t w, int32_t h, FNA3D_CubeMapFace cubeMapFace, int32_t level, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetTextureDataCube a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.x = x;
++	a.y = y;
++	a.w = w;
++	a.h = h;
++	a.cubeMapFace = cubeMapFace;
++	a.level = level;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_GetTextureDataCube, &a, "GetTextureDataCube");
++}
++typedef struct { int32_t width; int32_t height; FNA3D_SurfaceFormat format; int32_t multiSampleCount; FNA3D_Texture* texture; FNA3D_Renderbuffer* ret; int32_t cm_pad; } CMT_S_GenColorRenderbuffer;
++static void CMT_SR_GenColorRenderbuffer(CMT *P, void *v) { CMT_S_GenColorRenderbuffer *a = (CMT_S_GenColorRenderbuffer*) v; a->ret = P->real.GenColorRenderbuffer(P->realData, a->width, a->height, a->format, a->multiSampleCount, a->texture); }
++static FNA3D_Renderbuffer* CMT_GenColorRenderbuffer(FNA3D_Renderer *driverData, int32_t width, int32_t height, FNA3D_SurfaceFormat format, int32_t multiSampleCount, FNA3D_Texture* texture)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GenColorRenderbuffer a;
++	SDL_zero(a);
++	a.width = width;
++	a.height = height;
++	a.format = format;
++	a.multiSampleCount = multiSampleCount;
++	a.texture = texture;
++	CMT_Sync(P, CMT_SR_GenColorRenderbuffer, &a, "GenColorRenderbuffer");
++	return a.ret;
++}
++typedef struct { int32_t width; int32_t height; FNA3D_DepthFormat format; int32_t multiSampleCount; FNA3D_Renderbuffer* ret; int32_t cm_pad; } CMT_S_GenDepthStencilRenderbuffer;
++static void CMT_SR_GenDepthStencilRenderbuffer(CMT *P, void *v) { CMT_S_GenDepthStencilRenderbuffer *a = (CMT_S_GenDepthStencilRenderbuffer*) v; a->ret = P->real.GenDepthStencilRenderbuffer(P->realData, a->width, a->height, a->format, a->multiSampleCount); }
++static FNA3D_Renderbuffer* CMT_GenDepthStencilRenderbuffer(FNA3D_Renderer *driverData, int32_t width, int32_t height, FNA3D_DepthFormat format, int32_t multiSampleCount)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GenDepthStencilRenderbuffer a;
++	SDL_zero(a);
++	a.width = width;
++	a.height = height;
++	a.format = format;
++	a.multiSampleCount = multiSampleCount;
++	CMT_Sync(P, CMT_SR_GenDepthStencilRenderbuffer, &a, "GenDepthStencilRenderbuffer");
++	return a.ret;
++}
++typedef struct { FNA3D_Renderbuffer* renderbuffer; int32_t cm_pad; } CMT_A_AddDisposeRenderbuffer;
++static void CMT_AddDisposeRenderbuffer(FNA3D_Renderer *driverData, FNA3D_Renderbuffer* renderbuffer)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_AddDisposeRenderbuffer *a = (CMT_A_AddDisposeRenderbuffer*) CMT_Begin(P, CMT_OP_AddDisposeRenderbuffer, sizeof(CMT_A_AddDisposeRenderbuffer));
++	a->renderbuffer = renderbuffer;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_AddDisposeRenderbuffer(CMT *P, void *v) { CMT_A_AddDisposeRenderbuffer *a = (CMT_A_AddDisposeRenderbuffer*) v; P->real.AddDisposeRenderbuffer(P->realData, a->renderbuffer); }
++typedef struct { uint8_t dynamic; FNA3D_BufferUsage usage; int32_t sizeInBytes; FNA3D_Buffer* ret; int32_t cm_pad; } CMT_S_GenVertexBuffer;
++static void CMT_SR_GenVertexBuffer(CMT *P, void *v) { CMT_S_GenVertexBuffer *a = (CMT_S_GenVertexBuffer*) v; a->ret = P->real.GenVertexBuffer(P->realData, a->dynamic, a->usage, a->sizeInBytes); }
++static FNA3D_Buffer* CMT_GenVertexBuffer(FNA3D_Renderer *driverData, uint8_t dynamic, FNA3D_BufferUsage usage, int32_t sizeInBytes)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GenVertexBuffer a;
++	SDL_zero(a);
++	a.dynamic = dynamic;
++	a.usage = usage;
++	a.sizeInBytes = sizeInBytes;
++	CMT_Sync(P, CMT_SR_GenVertexBuffer, &a, "GenVertexBuffer");
++	return a.ret;
++}
++typedef struct { FNA3D_Buffer* buffer; int32_t cm_pad; } CMT_A_AddDisposeVertexBuffer;
++static void CMT_AddDisposeVertexBuffer(FNA3D_Renderer *driverData, FNA3D_Buffer* buffer)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_AddDisposeVertexBuffer *a = (CMT_A_AddDisposeVertexBuffer*) CMT_Begin(P, CMT_OP_AddDisposeVertexBuffer, sizeof(CMT_A_AddDisposeVertexBuffer));
++	a->buffer = buffer;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_AddDisposeVertexBuffer(CMT *P, void *v) { CMT_A_AddDisposeVertexBuffer *a = (CMT_A_AddDisposeVertexBuffer*) v; P->real.AddDisposeVertexBuffer(P->realData, a->buffer); }
++typedef struct { FNA3D_Buffer* buffer; int32_t offsetInBytes; void* data; int32_t elementCount; int32_t elementSizeInBytes; int32_t vertexStride;  int32_t cm_pad; } CMT_S_GetVertexBufferData;
++static void CMT_SR_GetVertexBufferData(CMT *P, void *v) { CMT_S_GetVertexBufferData *a = (CMT_S_GetVertexBufferData*) v; P->real.GetVertexBufferData(P->realData, a->buffer, a->offsetInBytes, a->data, a->elementCount, a->elementSizeInBytes, a->vertexStride); }
++static void CMT_GetVertexBufferData(FNA3D_Renderer *driverData, FNA3D_Buffer* buffer, int32_t offsetInBytes, void* data, int32_t elementCount, int32_t elementSizeInBytes, int32_t vertexStride)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetVertexBufferData a;
++	SDL_zero(a);
++	a.buffer = buffer;
++	a.offsetInBytes = offsetInBytes;
++	a.data = data;
++	a.elementCount = elementCount;
++	a.elementSizeInBytes = elementSizeInBytes;
++	a.vertexStride = vertexStride;
++	CMT_Sync(P, CMT_SR_GetVertexBufferData, &a, "GetVertexBufferData");
++}
++typedef struct { uint8_t dynamic; FNA3D_BufferUsage usage; int32_t sizeInBytes; FNA3D_Buffer* ret; int32_t cm_pad; } CMT_S_GenIndexBuffer;
++static void CMT_SR_GenIndexBuffer(CMT *P, void *v) { CMT_S_GenIndexBuffer *a = (CMT_S_GenIndexBuffer*) v; a->ret = P->real.GenIndexBuffer(P->realData, a->dynamic, a->usage, a->sizeInBytes); }
++static FNA3D_Buffer* CMT_GenIndexBuffer(FNA3D_Renderer *driverData, uint8_t dynamic, FNA3D_BufferUsage usage, int32_t sizeInBytes)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GenIndexBuffer a;
++	SDL_zero(a);
++	a.dynamic = dynamic;
++	a.usage = usage;
++	a.sizeInBytes = sizeInBytes;
++	CMT_Sync(P, CMT_SR_GenIndexBuffer, &a, "GenIndexBuffer");
++	return a.ret;
++}
++typedef struct { FNA3D_Buffer* buffer; int32_t cm_pad; } CMT_A_AddDisposeIndexBuffer;
++static void CMT_AddDisposeIndexBuffer(FNA3D_Renderer *driverData, FNA3D_Buffer* buffer)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_AddDisposeIndexBuffer *a = (CMT_A_AddDisposeIndexBuffer*) CMT_Begin(P, CMT_OP_AddDisposeIndexBuffer, sizeof(CMT_A_AddDisposeIndexBuffer));
++	a->buffer = buffer;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_AddDisposeIndexBuffer(CMT *P, void *v) { CMT_A_AddDisposeIndexBuffer *a = (CMT_A_AddDisposeIndexBuffer*) v; P->real.AddDisposeIndexBuffer(P->realData, a->buffer); }
++typedef struct { FNA3D_Buffer* buffer; int32_t offsetInBytes; void* data; int32_t dataLength;  int32_t cm_pad; } CMT_S_GetIndexBufferData;
++static void CMT_SR_GetIndexBufferData(CMT *P, void *v) { CMT_S_GetIndexBufferData *a = (CMT_S_GetIndexBufferData*) v; P->real.GetIndexBufferData(P->realData, a->buffer, a->offsetInBytes, a->data, a->dataLength); }
++static void CMT_GetIndexBufferData(FNA3D_Renderer *driverData, FNA3D_Buffer* buffer, int32_t offsetInBytes, void* data, int32_t dataLength)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetIndexBufferData a;
++	SDL_zero(a);
++	a.buffer = buffer;
++	a.offsetInBytes = offsetInBytes;
++	a.data = data;
++	a.dataLength = dataLength;
++	CMT_Sync(P, CMT_SR_GetIndexBufferData, &a, "GetIndexBufferData");
++}
++typedef struct { FNA3D_Effect* effect; MOJOSHADER_effectTechnique* technique; int32_t cm_pad; } CMT_A_SetEffectTechnique;
++static void CMT_SetEffectTechnique(FNA3D_Renderer *driverData, FNA3D_Effect* effect, MOJOSHADER_effectTechnique* technique)
++{
++	CMT *P = (CMT*) driverData;
++	{ CMT_Eff *e = CMT_EffFind(P, effect); if (e) e->tech = technique; }
++	CMT_A_SetEffectTechnique *a = (CMT_A_SetEffectTechnique*) CMT_Begin(P, CMT_OP_SetEffectTechnique, sizeof(CMT_A_SetEffectTechnique));
++	a->effect = effect;
++	a->technique = technique;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_SetEffectTechnique(CMT *P, void *v) { CMT_A_SetEffectTechnique *a = (CMT_A_SetEffectTechnique*) v; P->real.SetEffectTechnique(P->realData, a->effect, a->technique); }
++typedef struct { FNA3D_Effect* effect; int32_t cm_pad; } CMT_A_EndPassRestore;
++static void CMT_EndPassRestore(FNA3D_Renderer *driverData, FNA3D_Effect* effect)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_EndPassRestore *a = (CMT_A_EndPassRestore*) CMT_Begin(P, CMT_OP_EndPassRestore, sizeof(CMT_A_EndPassRestore));
++	a->effect = effect;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_EndPassRestore(CMT *P, void *v) { CMT_A_EndPassRestore *a = (CMT_A_EndPassRestore*) v; P->real.EndPassRestore(P->realData, a->effect); }
++typedef struct {  FNA3D_Query* ret; int32_t cm_pad; } CMT_S_CreateQuery;
++static void CMT_SR_CreateQuery(CMT *P, void *v) { CMT_S_CreateQuery *a = (CMT_S_CreateQuery*) v; a->ret = P->real.CreateQuery(P->realData); }
++static FNA3D_Query* CMT_CreateQuery(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CreateQuery a;
++	SDL_zero(a);
++	CMT_Sync(P, CMT_SR_CreateQuery, &a, "CreateQuery");
++	return a.ret;
++}
++typedef struct { FNA3D_Query* query; int32_t cm_pad; } CMT_A_AddDisposeQuery;
++static void CMT_AddDisposeQuery(FNA3D_Renderer *driverData, FNA3D_Query* query)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_AddDisposeQuery *a = (CMT_A_AddDisposeQuery*) CMT_Begin(P, CMT_OP_AddDisposeQuery, sizeof(CMT_A_AddDisposeQuery));
++	a->query = query;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_AddDisposeQuery(CMT *P, void *v) { CMT_A_AddDisposeQuery *a = (CMT_A_AddDisposeQuery*) v; P->real.AddDisposeQuery(P->realData, a->query); }
++typedef struct { FNA3D_Query* query; int32_t cm_pad; } CMT_A_QueryBegin;
++static void CMT_QueryBegin(FNA3D_Renderer *driverData, FNA3D_Query* query)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_QueryBegin *a = (CMT_A_QueryBegin*) CMT_Begin(P, CMT_OP_QueryBegin, sizeof(CMT_A_QueryBegin));
++	a->query = query;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_QueryBegin(CMT *P, void *v) { CMT_A_QueryBegin *a = (CMT_A_QueryBegin*) v; P->real.QueryBegin(P->realData, a->query); }
++typedef struct { FNA3D_Query* query; int32_t cm_pad; } CMT_A_QueryEnd;
++static void CMT_QueryEnd(FNA3D_Renderer *driverData, FNA3D_Query* query)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_A_QueryEnd *a = (CMT_A_QueryEnd*) CMT_Begin(P, CMT_OP_QueryEnd, sizeof(CMT_A_QueryEnd));
++	a->query = query;
++	CMT_EndEx(P, 0);
++}
++static void CMT_R_QueryEnd(CMT *P, void *v) { CMT_A_QueryEnd *a = (CMT_A_QueryEnd*) v; P->real.QueryEnd(P->realData, a->query); }
++typedef struct { FNA3D_Query* query; uint8_t ret; int32_t cm_pad; } CMT_S_QueryComplete;
++static void CMT_SR_QueryComplete(CMT *P, void *v) { CMT_S_QueryComplete *a = (CMT_S_QueryComplete*) v; a->ret = P->real.QueryComplete(P->realData, a->query); }
++static uint8_t CMT_QueryComplete(FNA3D_Renderer *driverData, FNA3D_Query* query)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_QueryComplete a;
++	SDL_zero(a);
++	a.query = query;
++	CMT_Sync(P, CMT_SR_QueryComplete, &a, "QueryComplete");
++	return a.ret;
++}
++typedef struct { FNA3D_Query* query; int32_t ret; int32_t cm_pad; } CMT_S_QueryPixelCount;
++static void CMT_SR_QueryPixelCount(CMT *P, void *v) { CMT_S_QueryPixelCount *a = (CMT_S_QueryPixelCount*) v; a->ret = P->real.QueryPixelCount(P->realData, a->query); }
++static int32_t CMT_QueryPixelCount(FNA3D_Renderer *driverData, FNA3D_Query* query)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_QueryPixelCount a;
++	SDL_zero(a);
++	a.query = query;
++	CMT_Sync(P, CMT_SR_QueryPixelCount, &a, "QueryPixelCount");
++	return a.ret;
++}
++typedef struct {  uint8_t ret; int32_t cm_pad; } CMT_S_SupportsDXT1;
++static void CMT_SR_SupportsDXT1(CMT *P, void *v) { CMT_S_SupportsDXT1 *a = (CMT_S_SupportsDXT1*) v; a->ret = P->real.SupportsDXT1(P->realData); }
++static uint8_t CMT_SupportsDXT1(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SupportsDXT1 a;
++	SDL_zero(a);
++	if (P->cache_SupportsDXT1_ok) return P->cache_SupportsDXT1;
++	CMT_Sync(P, CMT_SR_SupportsDXT1, &a, "SupportsDXT1");
++	P->cache_SupportsDXT1 = a.ret; P->cache_SupportsDXT1_ok = 1;
++	return a.ret;
++}
++typedef struct {  uint8_t ret; int32_t cm_pad; } CMT_S_SupportsS3TC;
++static void CMT_SR_SupportsS3TC(CMT *P, void *v) { CMT_S_SupportsS3TC *a = (CMT_S_SupportsS3TC*) v; a->ret = P->real.SupportsS3TC(P->realData); }
++static uint8_t CMT_SupportsS3TC(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SupportsS3TC a;
++	SDL_zero(a);
++	if (P->cache_SupportsS3TC_ok) return P->cache_SupportsS3TC;
++	CMT_Sync(P, CMT_SR_SupportsS3TC, &a, "SupportsS3TC");
++	P->cache_SupportsS3TC = a.ret; P->cache_SupportsS3TC_ok = 1;
++	return a.ret;
++}
++typedef struct {  uint8_t ret; int32_t cm_pad; } CMT_S_SupportsBC7;
++static void CMT_SR_SupportsBC7(CMT *P, void *v) { CMT_S_SupportsBC7 *a = (CMT_S_SupportsBC7*) v; a->ret = P->real.SupportsBC7(P->realData); }
++static uint8_t CMT_SupportsBC7(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SupportsBC7 a;
++	SDL_zero(a);
++	if (P->cache_SupportsBC7_ok) return P->cache_SupportsBC7;
++	CMT_Sync(P, CMT_SR_SupportsBC7, &a, "SupportsBC7");
++	P->cache_SupportsBC7 = a.ret; P->cache_SupportsBC7_ok = 1;
++	return a.ret;
++}
++typedef struct {  uint8_t ret; int32_t cm_pad; } CMT_S_SupportsHardwareInstancing;
++static void CMT_SR_SupportsHardwareInstancing(CMT *P, void *v) { CMT_S_SupportsHardwareInstancing *a = (CMT_S_SupportsHardwareInstancing*) v; a->ret = P->real.SupportsHardwareInstancing(P->realData); }
++static uint8_t CMT_SupportsHardwareInstancing(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SupportsHardwareInstancing a;
++	SDL_zero(a);
++	if (P->cache_SupportsHardwareInstancing_ok) return P->cache_SupportsHardwareInstancing;
++	CMT_Sync(P, CMT_SR_SupportsHardwareInstancing, &a, "SupportsHardwareInstancing");
++	P->cache_SupportsHardwareInstancing = a.ret; P->cache_SupportsHardwareInstancing_ok = 1;
++	return a.ret;
++}
++typedef struct {  uint8_t ret; int32_t cm_pad; } CMT_S_SupportsNoOverwrite;
++static void CMT_SR_SupportsNoOverwrite(CMT *P, void *v) { CMT_S_SupportsNoOverwrite *a = (CMT_S_SupportsNoOverwrite*) v; a->ret = P->real.SupportsNoOverwrite(P->realData); }
++static uint8_t CMT_SupportsNoOverwrite(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SupportsNoOverwrite a;
++	SDL_zero(a);
++	if (P->cache_SupportsNoOverwrite_ok) return P->cache_SupportsNoOverwrite;
++	CMT_Sync(P, CMT_SR_SupportsNoOverwrite, &a, "SupportsNoOverwrite");
++	P->cache_SupportsNoOverwrite = a.ret; P->cache_SupportsNoOverwrite_ok = 1;
++	return a.ret;
++}
++typedef struct {  uint8_t ret; int32_t cm_pad; } CMT_S_SupportsSRGBRenderTargets;
++static void CMT_SR_SupportsSRGBRenderTargets(CMT *P, void *v) { CMT_S_SupportsSRGBRenderTargets *a = (CMT_S_SupportsSRGBRenderTargets*) v; a->ret = P->real.SupportsSRGBRenderTargets(P->realData); }
++static uint8_t CMT_SupportsSRGBRenderTargets(FNA3D_Renderer *driverData)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SupportsSRGBRenderTargets a;
++	SDL_zero(a);
++	if (P->cache_SupportsSRGBRenderTargets_ok) return P->cache_SupportsSRGBRenderTargets;
++	CMT_Sync(P, CMT_SR_SupportsSRGBRenderTargets, &a, "SupportsSRGBRenderTargets");
++	P->cache_SupportsSRGBRenderTargets = a.ret; P->cache_SupportsSRGBRenderTargets_ok = 1;
++	return a.ret;
++}
++typedef struct { int32_t* textures; int32_t* vertexTextures;  int32_t cm_pad; } CMT_S_GetMaxTextureSlots;
++static void CMT_SR_GetMaxTextureSlots(CMT *P, void *v) { CMT_S_GetMaxTextureSlots *a = (CMT_S_GetMaxTextureSlots*) v; P->real.GetMaxTextureSlots(P->realData, a->textures, a->vertexTextures); }
++static void CMT_GetMaxTextureSlots(FNA3D_Renderer *driverData, int32_t* textures, int32_t* vertexTextures)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetMaxTextureSlots a;
++	SDL_zero(a);
++	a.textures = textures;
++	a.vertexTextures = vertexTextures;
++	if (P->cache_slots_ok) { *textures = P->cache_tex; *vertexTextures = P->cache_vtex; return; }
++	CMT_Sync(P, CMT_SR_GetMaxTextureSlots, &a, "GetMaxTextureSlots");
++	P->cache_tex = *textures; P->cache_vtex = *vertexTextures; P->cache_slots_ok = 1;
++}
++typedef struct { FNA3D_SurfaceFormat format; int32_t multiSampleCount; int32_t ret; int32_t cm_pad; } CMT_S_GetMaxMultiSampleCount;
++static void CMT_SR_GetMaxMultiSampleCount(CMT *P, void *v) { CMT_S_GetMaxMultiSampleCount *a = (CMT_S_GetMaxMultiSampleCount*) v; a->ret = P->real.GetMaxMultiSampleCount(P->realData, a->format, a->multiSampleCount); }
++static int32_t CMT_GetMaxMultiSampleCount(FNA3D_Renderer *driverData, FNA3D_SurfaceFormat format, int32_t multiSampleCount)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetMaxMultiSampleCount a;
++	SDL_zero(a);
++	a.format = format;
++	a.multiSampleCount = multiSampleCount;
++	CMT_Sync(P, CMT_SR_GetMaxMultiSampleCount, &a, "GetMaxMultiSampleCount");
++	return a.ret;
++}
++typedef struct { const char* text;  int32_t cm_pad; } CMT_S_SetStringMarker;
++static void CMT_SR_SetStringMarker(CMT *P, void *v) { CMT_S_SetStringMarker *a = (CMT_S_SetStringMarker*) v; P->real.SetStringMarker(P->realData, a->text); }
++static void CMT_SetStringMarker(FNA3D_Renderer *driverData, const char* text)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SetStringMarker a;
++	SDL_zero(a);
++	a.text = text;
++	CMT_Sync(P, CMT_SR_SetStringMarker, &a, "SetStringMarker");
++}
++typedef struct { FNA3D_Texture* texture; const char* text;  int32_t cm_pad; } CMT_S_SetTextureName;
++static void CMT_SR_SetTextureName(CMT *P, void *v) { CMT_S_SetTextureName *a = (CMT_S_SetTextureName*) v; P->real.SetTextureName(P->realData, a->texture, a->text); }
++static void CMT_SetTextureName(FNA3D_Renderer *driverData, FNA3D_Texture* texture, const char* text)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_SetTextureName a;
++	SDL_zero(a);
++	a.texture = texture;
++	a.text = text;
++	CMT_Sync(P, CMT_SR_SetTextureName, &a, "SetTextureName");
++}
++typedef struct { FNA3D_SysRendererEXT* renderer;  int32_t cm_pad; } CMT_S_GetSysRenderer;
++static void CMT_SR_GetSysRenderer(CMT *P, void *v) { CMT_S_GetSysRenderer *a = (CMT_S_GetSysRenderer*) v; P->real.GetSysRenderer(P->realData, a->renderer); }
++static void CMT_GetSysRenderer(FNA3D_Renderer *driverData, FNA3D_SysRendererEXT* renderer)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_GetSysRenderer a;
++	SDL_zero(a);
++	a.renderer = renderer;
++	CMT_Sync(P, CMT_SR_GetSysRenderer, &a, "GetSysRenderer");
++}
++typedef struct { FNA3D_SysTextureEXT* externalTextureInfo; FNA3D_Texture* ret; int32_t cm_pad; } CMT_S_CreateSysTexture;
++static void CMT_SR_CreateSysTexture(CMT *P, void *v) { CMT_S_CreateSysTexture *a = (CMT_S_CreateSysTexture*) v; a->ret = P->real.CreateSysTexture(P->realData, a->externalTextureInfo); }
++static FNA3D_Texture* CMT_CreateSysTexture(FNA3D_Renderer *driverData, FNA3D_SysTextureEXT* externalTextureInfo)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_CreateSysTexture a;
++	SDL_zero(a);
++	a.externalTextureInfo = externalTextureInfo;
++	CMT_Sync(P, CMT_SR_CreateSysTexture, &a, "CreateSysTexture");
++	return a.ret;
++}
++
++typedef struct { FNA3D_PresentationParameters *pp; } CMT_S_Reset;
++static void CMT_SR_Reset(CMT *P, void *v) { P->real.ResetBackbuffer(P->realData, ((CMT_S_Reset*) v)->pp); }
++static void CMT_ResetBackbuffer(FNA3D_Renderer *driverData, FNA3D_PresentationParameters *presentationParameters)
++{
++	CMT *P = (CMT*) driverData;
++	CMT_S_Reset s; s.pp = presentationParameters;
++	CMT_Sync(P, CMT_SR_Reset, &s, "ResetBackbuffer");
++	P->cache_bbsize_ok = 0; P->cache_GetBackbufferSurfaceFormat_ok = 0; P->cache_GetBackbufferDepthFormat_ok = 0; P->cache_GetBackbufferMultiSampleCount_ok = 0;
++}
++
++/* ---------- render thread ---------- */
++
++static int CMT_HasWork(CMT *P) { return P->quit || (uint32_t) SDL_GetAtomicInt(&P->w) != (uint32_t) SDL_GetAtomicInt(&P->r); }
++extern void OPENGL_CM_ClaimThread(FNA3D_Renderer *driverData);
++static int CMT_Thread(SceSize args, void *argp)
++{
++	CMT *P = *(CMT**) argp;
++	uint32_t r = (uint32_t) SDL_GetAtomicInt(&P->r);
++	(void) args;
++	SDL_GL_MakeCurrent(P->window, P->context);
++	OPENGL_CM_ClaimThread(P->realData);
++	while (1)
++	{
++		uint32_t pos, op, size;
++		uint8_t *p;
++		uint64_t t0;
++		if ((uint32_t) SDL_GetAtomicInt(&P->w) == r)
++		{
++			int spin;
++			if (P->quit) break;
++			for (spin = 0; spin < 4000 && (uint32_t) SDL_GetAtomicInt(&P->w) == r; spin++)
++				__asm__ volatile("yield");
++			if ((uint32_t) SDL_GetAtomicInt(&P->w) != r) continue;
++			CMT_WaitCv(P, &P->consWait, CMT_HasWork);
++			continue;
++		}
++		pos = r & (CMT_RING - 1);
++		op = ((uint32_t*) (P->ring + pos))[0];
++		size = ((uint32_t*) (P->ring + pos))[1];
++		p = P->ring + pos + 8;
++		t0 = SDL_GetTicksNS();
++		switch (op)
++		{
++		case CMT_OP_WRAP: break;
++		case CMT_OP_SYNC:
++		{
++			CMT_SyncCmd *c = (CMT_SyncCmd*) p;
++			c->fn(P, c->arg);
++			SDL_SetAtomicInt(c->done, 1);
++			SDL_LockMutex(P->m); SDL_BroadcastCondition(P->cv); SDL_UnlockMutex(P->m);
++			break;
++		}
++		case CMT_OP_VBB: CMT_R_VBB(P, p); break;
++		case CMT_OP_RT: CMT_R_RT(P, p); break;
++		case CMT_OP_VBDATA: CMT_R_VBData(P, p); break;
++		case CMT_OP_IBDATA: CMT_R_IBData(P, p); break;
++		case CMT_OP_EFFECT: CMT_R_Apply(P, p); break;
++		case CMT_OP_DISPOSEEFFECT: CMT_R_DisposeEffect(P, p); break;
++		case CMT_OP_SwapBuffers: CMT_R_SwapBuffers(P, p); break;
++		case CMT_OP_Clear: CMT_R_Clear(P, p); break;
++		case CMT_OP_DrawIndexedPrimitives: CMT_R_DrawIndexedPrimitives(P, p); break;
++		case CMT_OP_DrawInstancedPrimitives: CMT_R_DrawInstancedPrimitives(P, p); break;
++		case CMT_OP_DrawPrimitives: CMT_R_DrawPrimitives(P, p); break;
++		case CMT_OP_SetViewport: CMT_R_SetViewport(P, p); break;
++		case CMT_OP_SetScissorRect: CMT_R_SetScissorRect(P, p); break;
++		case CMT_OP_SetBlendFactor: CMT_R_SetBlendFactor(P, p); break;
++		case CMT_OP_SetMultiSampleMask: CMT_R_SetMultiSampleMask(P, p); break;
++		case CMT_OP_SetReferenceStencil: CMT_R_SetReferenceStencil(P, p); break;
++		case CMT_OP_SetBlendState: CMT_R_SetBlendState(P, p); break;
++		case CMT_OP_SetDepthStencilState: CMT_R_SetDepthStencilState(P, p); break;
++		case CMT_OP_ApplyRasterizerState: CMT_R_ApplyRasterizerState(P, p); break;
++		case CMT_OP_VerifySampler: CMT_R_VerifySampler(P, p); break;
++		case CMT_OP_VerifyVertexSampler: CMT_R_VerifyVertexSampler(P, p); break;
++		case CMT_OP_ResolveTarget: CMT_R_ResolveTarget(P, p); break;
++		case CMT_OP_AddDisposeTexture: CMT_R_AddDisposeTexture(P, p); break;
++		case CMT_OP_AddDisposeRenderbuffer: CMT_R_AddDisposeRenderbuffer(P, p); break;
++		case CMT_OP_AddDisposeVertexBuffer: CMT_R_AddDisposeVertexBuffer(P, p); break;
++		case CMT_OP_AddDisposeIndexBuffer: CMT_R_AddDisposeIndexBuffer(P, p); break;
++		case CMT_OP_SetEffectTechnique: CMT_R_SetEffectTechnique(P, p); break;
++		case CMT_OP_EndPassRestore: CMT_R_EndPassRestore(P, p); break;
++		case CMT_OP_AddDisposeQuery: CMT_R_AddDisposeQuery(P, p); break;
++		case CMT_OP_QueryBegin: CMT_R_QueryBegin(P, p); break;
++		case CMT_OP_QueryEnd: CMT_R_QueryEnd(P, p); break;
++		default: FNA3D_LogError("CMTHREAD bad op %u at %u", op, pos); break;
++		}
++		{ uint64_t d = SDL_GetTicksNS() - t0; cmt_render_busy_ns += d; if (op < CMT_OP_COUNT) { cmt_op_ns[op] += d; cmt_op_n[op]++; } }
++		r += size;
++		SDL_SetAtomicInt(&P->r, (int) r);
++		CMT_Wake(P, &P->prodWait);
++	}
++	return 0;
++}
++
++typedef struct { FNA3D_Device *dev; } CMT_S_Destroy;
++static void CMT_SR_Destroy(CMT *P, void *v) { (void) P; ((CMT_S_Destroy*) v)->dev->DestroyDevice(((CMT_S_Destroy*) v)->dev); }
++static void CMT_DestroyDevice(FNA3D_Device *device)
++{
++	CMT *P = (CMT*) device->driverData;
++	CMT_S_Destroy s;
++	SDL_memcpy(device, &P->real, sizeof(FNA3D_Device));
++	device->driverData = P->realData;
++	s.dev = device;
++	CMT_Sync(P, CMT_SR_Destroy, &s, "DestroyDevice");
++	P->quit = 1;
++	CMT_Wake(P, &P->consWait);
++	SDL_LockMutex(P->m); SDL_BroadcastCondition(P->cv); SDL_UnlockMutex(P->m);
++	sceKernelWaitThreadEnd(P->thid, NULL, NULL);
++	sceKernelDeleteThread(P->thid);
++	cmt_global = NULL; CM_render_thid = -1;
++}
++
++FNA3D_Device* CMT_Wrap(FNA3D_Device *dev)
++{
++	const char *e = SDL_getenv("CM_RENDER_THREAD");
++	const char *core = SDL_getenv("CM_RENDER_CORE");
++	CMT *P;
++	int mask;
++	if (dev == NULL || (e && e[0] == '0')) return dev;
++	P = (CMT*) SDL_calloc(1, sizeof(CMT));
++	P->ring = (uint8_t*) SDL_malloc(CMT_RING);
++	if (P->ring == NULL) { SDL_free(P); FNA3D_LogWarn("CMTHREAD: no memory for the ring; single-threaded"); return dev; }
++	SDL_memcpy(&P->real, dev, sizeof(FNA3D_Device));
++	P->realData = dev->driverData;
++	P->prodLock = SDL_CreateMutex(); P->m = SDL_CreateMutex(); P->cv = SDL_CreateCondition();
++	P->window = SDL_GL_GetCurrentWindow();
++	P->context = SDL_GL_GetCurrentContext();
++	mask = core && core[0] == '0' ? SCE_KERNEL_CPU_MASK_USER_0 : core && core[0] == '3' ? SCE_KERNEL_CPU_MASK_USER_3 : SCE_KERNEL_CPU_MASK_USER_2;
++	P->thid = sceKernelCreateThread("cm-render", CMT_Thread, 0x10000100, 4 * 1024 * 1024, 0, mask, NULL);
++	if (P->thid < 0)
++	{
++		FNA3D_LogWarn("CMTHREAD: cannot create the render thread (0x%08x); single-threaded", (unsigned) P->thid);
++		SDL_free(P->ring); SDL_free(P);
++		return dev;
++	}
++	cmt_global = P; CM_render_thid = P->thid;
++	/* the game thread stops being the GL thread */
++	dev->driverData = (FNA3D_Renderer*) P;
++	dev->SwapBuffers = CMT_SwapBuffers;
++	dev->Clear = CMT_Clear;
++	dev->DrawIndexedPrimitives = CMT_DrawIndexedPrimitives;
++	dev->DrawInstancedPrimitives = CMT_DrawInstancedPrimitives;
++	dev->DrawPrimitives = CMT_DrawPrimitives;
++	dev->SetViewport = CMT_SetViewport;
++	dev->SetScissorRect = CMT_SetScissorRect;
++	dev->GetBlendFactor = CMT_GetBlendFactor;
++	dev->SetBlendFactor = CMT_SetBlendFactor;
++	dev->GetMultiSampleMask = CMT_GetMultiSampleMask;
++	dev->SetMultiSampleMask = CMT_SetMultiSampleMask;
++	dev->GetReferenceStencil = CMT_GetReferenceStencil;
++	dev->SetReferenceStencil = CMT_SetReferenceStencil;
++	dev->SetBlendState = CMT_SetBlendState;
++	dev->SetDepthStencilState = CMT_SetDepthStencilState;
++	dev->ApplyRasterizerState = CMT_ApplyRasterizerState;
++	dev->VerifySampler = CMT_VerifySampler;
++	dev->VerifyVertexSampler = CMT_VerifyVertexSampler;
++	dev->ResolveTarget = CMT_ResolveTarget;
++	dev->ReadBackbuffer = CMT_ReadBackbuffer;
++	dev->GetBackbufferSize = CMT_GetBackbufferSize;
++	dev->GetBackbufferSurfaceFormat = CMT_GetBackbufferSurfaceFormat;
++	dev->GetBackbufferDepthFormat = CMT_GetBackbufferDepthFormat;
++	dev->GetBackbufferMultiSampleCount = CMT_GetBackbufferMultiSampleCount;
++	dev->CreateTexture2D = CMT_CreateTexture2D;
++	dev->CreateTexture3D = CMT_CreateTexture3D;
++	dev->CreateTextureCube = CMT_CreateTextureCube;
++	dev->AddDisposeTexture = CMT_AddDisposeTexture;
++	dev->SetTextureData2D = CMT_SetTextureData2D;
++	dev->SetTextureData3D = CMT_SetTextureData3D;
++	dev->SetTextureDataCube = CMT_SetTextureDataCube;
++	dev->SetTextureDataYUV = CMT_SetTextureDataYUV;
++	dev->GetTextureData2D = CMT_GetTextureData2D;
++	dev->GetTextureData3D = CMT_GetTextureData3D;
++	dev->GetTextureDataCube = CMT_GetTextureDataCube;
++	dev->GenColorRenderbuffer = CMT_GenColorRenderbuffer;
++	dev->GenDepthStencilRenderbuffer = CMT_GenDepthStencilRenderbuffer;
++	dev->AddDisposeRenderbuffer = CMT_AddDisposeRenderbuffer;
++	dev->GenVertexBuffer = CMT_GenVertexBuffer;
++	dev->AddDisposeVertexBuffer = CMT_AddDisposeVertexBuffer;
++	dev->GetVertexBufferData = CMT_GetVertexBufferData;
++	dev->GenIndexBuffer = CMT_GenIndexBuffer;
++	dev->AddDisposeIndexBuffer = CMT_AddDisposeIndexBuffer;
++	dev->GetIndexBufferData = CMT_GetIndexBufferData;
++	dev->SetEffectTechnique = CMT_SetEffectTechnique;
++	dev->EndPassRestore = CMT_EndPassRestore;
++	dev->CreateQuery = CMT_CreateQuery;
++	dev->AddDisposeQuery = CMT_AddDisposeQuery;
++	dev->QueryBegin = CMT_QueryBegin;
++	dev->QueryEnd = CMT_QueryEnd;
++	dev->QueryComplete = CMT_QueryComplete;
++	dev->QueryPixelCount = CMT_QueryPixelCount;
++	dev->SupportsDXT1 = CMT_SupportsDXT1;
++	dev->SupportsS3TC = CMT_SupportsS3TC;
++	dev->SupportsBC7 = CMT_SupportsBC7;
++	dev->SupportsHardwareInstancing = CMT_SupportsHardwareInstancing;
++	dev->SupportsNoOverwrite = CMT_SupportsNoOverwrite;
++	dev->SupportsSRGBRenderTargets = CMT_SupportsSRGBRenderTargets;
++	dev->GetMaxTextureSlots = CMT_GetMaxTextureSlots;
++	dev->GetMaxMultiSampleCount = CMT_GetMaxMultiSampleCount;
++	dev->SetStringMarker = CMT_SetStringMarker;
++	dev->SetTextureName = CMT_SetTextureName;
++	dev->GetSysRenderer = CMT_GetSysRenderer;
++	dev->CreateSysTexture = CMT_CreateSysTexture;
++	dev->DestroyDevice = CMT_DestroyDevice;
++	dev->ApplyVertexBufferBindings = CMT_ApplyVertexBufferBindings;
++	dev->SetRenderTargets = CMT_SetRenderTargets;
++	dev->SetVertexBufferData = CMT_SetVertexBufferData;
++	dev->SetIndexBufferData = CMT_SetIndexBufferData;
++	dev->ApplyEffect = CMT_ApplyEffect;
++	dev->AddDisposeEffect = CMT_AddDisposeEffect;
++	dev->CreateEffect = CMT_CreateEffect;
++	dev->CloneEffect = CMT_CloneEffect;
++	dev->BeginPassRestore = CMT_BeginPassRestore;
++	dev->ResetBackbuffer = CMT_ResetBackbuffer;
++	sceKernelStartThread(P->thid, sizeof(CMT*), &P);
++	FNA3D_LogInfo("CMTHREAD render thread started on core %d (ring %u KiB, up to %d frame queued)",
++		mask == SCE_KERNEL_CPU_MASK_USER_0 ? 0 : mask == SCE_KERNEL_CPU_MASK_USER_3 ? 3 : 2, CMT_RING / 1024, CMT_MAXLAG);
++	return dev;
++}
++#endif /* __vita__ */
+diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
+index 9d253ff..0561772 100644
+--- a/src/FNA3D_Driver_OpenGL.c
++++ b/src/FNA3D_Driver_OpenGL.c
+@@ -86,6 +86,7 @@ struct OpenGLTexture /* Cast from FNA3D_Texture* */
+ 	};
+ 	OpenGLTexture *next; /* linked list */
+ 	uint8_t external;
++	uint8_t cmHalf; /* CM-VITA: GPU copy stored at half width/height (DXT5) */
+ };
+ 
+ static OpenGLTexture NullTexture =
+@@ -113,6 +114,12 @@ struct OpenGLBuffer /* Cast from FNA3D_Buffer* */
+ 	intptr_t size;
+ 	GLenum dynamic;
+ 	OpenGLBuffer *next; /* linked list */
++#ifdef __vita__
++	/* CM-VITA: byte range read by draws issued since this storage was last (re)placed in the current frame;
++	 * GXM reads vertex data when the scene is submitted, so a NoOverwrite write into it would change those draws */
++	uint32_t cm_frame;
++	int32_t cm_lo, cm_hi;
++#endif
+ };
+ 
+ struct OpenGLRenderbuffer /* Cast from FNA3D_Renderbuffer* */
+@@ -1213,6 +1220,13 @@ static void OPENGL_GetBackbufferSize(
+ 
+ /* Quit */
+ 
++#ifdef __vita__
++/* CM-VITA: the threaded proxy (FNA3D_CMThread.c) makes its render thread the GL thread */
++void OPENGL_CM_ClaimThread(FNA3D_Renderer *driverData)
++{
++	((OpenGLRenderer*) driverData)->threadID = SDL_GetCurrentThreadID();
++}
++#endif
+ static void OPENGL_DestroyDevice(FNA3D_Device *device)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) device->driverData;
+@@ -1311,6 +1325,186 @@ static inline void DisposeResources(OpenGLRenderer *renderer)
+ 	#undef DISPOSE
+ }
+ 
++#ifdef __vita__
++/* CM-VITA GPU profiler: CM_GPU_PROF_AT=<seconds> profiles 3 frames from then on.
++ * Every render-target switch and present calls glFinish and logs how long the GPU
++ * took for the work queued since the previous mark, with the draw count. Slows those frames down. */
++extern void glFinish(void);
++static int cmprof_state; /* 0 idle, 1 armed, 2 running, 3 done */
++static Uint64 cmprof_at_ms, cmprof_t;
++static int cmprof_frames, cmprof_draws;
++static char cmprof_label[64] = "backbuffer";
++static void CMPROF_Mark(const char *next, int w, int h)
++{
++	if (cmprof_state == 0) {
++		const char *e = SDL_getenv("CM_GPU_PROF_AT");
++		cmprof_state = e ? 1 : 3;
++		if (e) cmprof_at_ms = (Uint64) SDL_atoi(e) * 1000;
++	}
++	if (cmprof_state != 2) return;
++	Uint64 before = SDL_GetTicksNS();
++	glFinish();
++	Uint64 now = SDL_GetTicksNS();
++	FNA3D_LogInfo("GPUPROF f%d %-24s %4d draws %7.2f ms total, CPU submit %6.2f ms, GPU wait %6.2f ms", cmprof_frames, cmprof_label, cmprof_draws,
++		(now - cmprof_t) / 1e6, (before - cmprof_t) / 1e6, (now - before) / 1e6);
++	cmprof_t = now;
++	cmprof_draws = 0;
++	if (w > 0) SDL_snprintf(cmprof_label, sizeof(cmprof_label), "%s %dx%d", next, w, h);
++	else SDL_snprintf(cmprof_label, sizeof(cmprof_label), "%s", next);
++}
++static void CMPROF_Frame(void)
++{
++	if (cmprof_state == 1 && SDL_GetTicks() >= cmprof_at_ms) {
++		glFinish();
++		cmprof_state = 2; cmprof_frames = 0; cmprof_draws = 0; cmprof_t = SDL_GetTicksNS();
++		SDL_snprintf(cmprof_label, sizeof(cmprof_label), "frame start");
++		FNA3D_LogInfo("GPUPROF start (each mark waits for the GPU)");
++	} else if (cmprof_state == 2 && ++cmprof_frames >= 3) {
++		cmprof_state = 3;
++		FNA3D_LogInfo("GPUPROF done");
++	}
++}
++#define CMPROF_DRAW() (cmprof_draws++)
++#else
++#define CMPROF_Mark(a,b,c)
++#define CMPROF_Frame()
++#define CMPROF_DRAW()
++#endif
++
++#ifdef __vita__
++/* CM-VITA frame tracer: records render-target switches, viewports, clears and draws of each frame.
++ * When a frame's sequence of render targets has not been seen before (after start-up), the frame
++ * is written to the log and a screenshot is requested from the host (CM_fna3d_shot_req). */
++volatile int CM_fna3d_shot_req = 0;
++#define CMTR_MAX 600
++static char cmtr_buf[CMTR_MAX][72];
++static int cmtr_n, cmtr_frames, cmtr_dumps;
++static uint32_t cmtr_sig = 2166136261u, cmtr_seen[48];
++static int cmtr_nseen;
++static void CMTR_Add(uint32_t sigpart, const char *fmt, ...) SDL_PRINTF_VARARG_FUNC(2);
++static int cmtr_on = -1;
++static void CMTR_Add(uint32_t sigpart, const char *fmt, ...)
++{
++	va_list ap;
++	if (cmtr_on <= 0) {
++		if (cmtr_on < 0) { const char *e = SDL_getenv("CM_TRACE"); cmtr_on = e && e[0] == '1'; }
++		if (!cmtr_on) return;
++	}
++	if (sigpart) { cmtr_sig ^= sigpart; cmtr_sig *= 16777619u; }
++	if (cmtr_n >= CMTR_MAX) return;
++	va_start(ap, fmt);
++	SDL_vsnprintf(cmtr_buf[cmtr_n++], sizeof(cmtr_buf[0]), fmt, ap);
++	va_end(ap);
++}
++static void CMTR_EndFrame(void)
++{
++	int i, seen = 0;
++	if (cmtr_on <= 0) return;
++	cmtr_frames++;
++	if (cmtr_frames > 300 && cmtr_dumps < 24) {
++		for (i = 0; i < cmtr_nseen; i++) if (cmtr_seen[i] == cmtr_sig) seen = 1;
++		if (!seen) {
++			if (cmtr_nseen < 48) cmtr_seen[cmtr_nseen++] = cmtr_sig;
++			cmtr_dumps++;
++			FNA3D_LogInfo("TRACE frame %d: new render-target pattern %08x, %d events", cmtr_frames, cmtr_sig, cmtr_n);
++			for (i = 0; i < cmtr_n; i++) FNA3D_LogInfo("TRACE   %s", cmtr_buf[i]);
++			CM_fna3d_shot_req = 1;
++		}
++	}
++	cmtr_n = 0;
++	cmtr_sig = 2166136261u;
++}
++#else
++#define CMTR_Add(...)
++#define CMTR_EndFrame()
++#endif
++
++#ifdef __vita__
++/* CM-VITA: deferred, merged clears. On the Vita every glClear is a full-screen quad, and a clear on a
++ * new target also opens a GPU scene. Consecutive clears with no draw between them are merged into one,
++ * and a backbuffer clear that is never drawn over (the game switches to a render target right away)
++ * is dropped: the backbuffer's contents are discarded on that switch anyway (DiscardContents). */
++static struct { int pending; FNA3D_ClearOptions options; FNA3D_Vec4 color; float depth; int32_t stencil; } cm_clear;
++static uint32_t cm_clears_merged, cm_clears_dropped;
++static void OPENGL_INTERNAL_ClearNow(FNA3D_Renderer *driverData, FNA3D_ClearOptions options, FNA3D_Vec4 *color, float depth, int32_t stencil);
++static void CM_FlushClear(FNA3D_Renderer *driverData)
++{
++	if (cm_clear.pending)
++	{
++		cm_clear.pending = 0;
++		OPENGL_INTERNAL_ClearNow(driverData, cm_clear.options, &cm_clear.color, cm_clear.depth, cm_clear.stencil);
++	}
++}
++static void OPENGL_Clear(
++	FNA3D_Renderer *driverData,
++	FNA3D_ClearOptions options,
++	FNA3D_Vec4 *color,
++	float depth,
++	int32_t stencil
++) {
++	CMTR_Add(0, "clear opts=%d%s", (int) options, cm_clear.pending ? " (merged)" : "");
++	if (cm_clear.pending)
++	{
++		cm_clears_merged++;
++		cm_clear.options = (FNA3D_ClearOptions) (cm_clear.options | options);
++	}
++	else
++	{
++		cm_clear.options = options;
++	}
++	cm_clear.pending = 1;
++	if (options & FNA3D_CLEAROPTIONS_TARGET) cm_clear.color = *color;
++	if (options & FNA3D_CLEAROPTIONS_DEPTHBUFFER) cm_clear.depth = depth;
++	if (options & FNA3D_CLEAROPTIONS_STENCIL) cm_clear.stencil = stencil;
++}
++#define CM_FLUSH_CLEAR(d) CM_FlushClear(d)
++#else
++#define CM_FLUSH_CLEAR(d)
++#endif
++
++#ifdef __vita__
++/* CM-VITA: CM_NULL_CYCLE_AT=<s>: from that time on, cycle through windows of 3 s. In window b (0..7) the draws
++ * with frame index 16*b..16*b+15 are clipped to one 32x32 tile (no fragment work); window 8 clips nothing.
++ * The mean frame time per window is logged after each cycle, showing which draws cost GPU time. */
++extern void vglCmNull(int on);
++extern unsigned long long sceKernelGetProcessTimeWide(void);
++static int cmnc_on = -1; static uint64_t cmnc_t0, cmnc_last; static int cmnc_k, cmnc_b = -1;
++static double cmnc_sum[9]; static int cmnc_n[9];
++#define CMNC_BUCKETS 9
++static void CMNC_Draw(void)
++{
++	if (cmnc_on <= 0) return;
++	if (cmnc_b >= 0 && cmnc_b < 8) vglCmNull(cmnc_k >= 16 * cmnc_b && cmnc_k < 16 * cmnc_b + 16);
++	cmnc_k++;
++}
++static void CMNC_EndFrame(void)
++{
++	uint64_t now;
++	if (cmnc_on < 0) { const char *e = SDL_getenv("CM_NULL_CYCLE_AT"); cmnc_on = e ? 1 : 0; cmnc_t0 = e ? (uint64_t) SDL_atoi(e) * 1000000ull : 0; }
++	if (cmnc_on <= 0) return;
++	now = sceKernelGetProcessTimeWide();
++	vglCmNull(0);
++	cmnc_k = 0;
++	if (now < cmnc_t0) { cmnc_last = now; return; }
++	{
++		int b = (int) (((now - cmnc_t0) / 3000000ull) % CMNC_BUCKETS);
++		if (cmnc_b >= 0 && cmnc_last) { cmnc_sum[cmnc_b] += (double) (now - cmnc_last) / 1000.0; cmnc_n[cmnc_b]++; }
++		if (b != cmnc_b && b == 0 && cmnc_b == CMNC_BUCKETS - 1) {
++			char line[512]; int o = 0, i;
++			o += SDL_snprintf(line + o, sizeof(line) - o, "NULLCYCLE mean frame ms by clipped draws:");
++			for (i = 0; i < CMNC_BUCKETS; i++) {
++				if (i < 8) o += SDL_snprintf(line + o, sizeof(line) - o, " [%d-%d] %.2f", 16 * i, 16 * i + 15, cmnc_n[i] ? cmnc_sum[i] / cmnc_n[i] : 0.0);
++				else o += SDL_snprintf(line + o, sizeof(line) - o, " [none] %.2f", cmnc_n[i] ? cmnc_sum[i] / cmnc_n[i] : 0.0);
++				cmnc_sum[i] = 0; cmnc_n[i] = 0;
++			}
++			FNA3D_LogInfo("%s", line);
++		}
++		cmnc_b = b;
++	}
++	cmnc_last = now;
++}
++#endif
++
+ static void OPENGL_SwapBuffers(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_Rect *sourceRectangle,
+@@ -1320,6 +1514,21 @@ static void OPENGL_SwapBuffers(
+ 	int32_t srcX, srcY, srcW, srcH;
+ 	int32_t dstX, dstY, dstW, dstH;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
++#ifdef __vita__
++	CMNC_EndFrame();
++	{
++		/* CM-VITA: keeps the textures drawn every frame in VRAM (see vglCmMigrate); on by default, CM_TEX_MIGRATE=0
++		 * turns it off. With the GPU the bottleneck in levels, sampling the level's textures from main RAM cost ~1 ms
++		 * of GPU time a frame (CM_GPU_TIMELINE=1: 17.6 -> 16.5 ms, level 1 from 55.8 to 59.3 fps). */
++		extern void vglCmMigrate(uint32_t budget_kib);
++		static int mig = -1;
++		if (mig < 0) { const char *e = SDL_getenv("CM_TEX_MIGRATE"); mig = !(e && e[0] == '0'); }
++		if (mig) vglCmMigrate(1024);
++	}
++#endif
++
++	CMPROF_Mark("present+swap", 0, 0);
+ 
+ 	/* Only the faux-backbuffer supports presenting
+ 	 * specific regions given to Present().
+@@ -1462,11 +1671,15 @@ static void OPENGL_SwapBuffers(
+ 
+ 	/* Destroy any disposed resources */
+ 	DisposeResources(renderer);
++
++	CMPROF_Mark("frame start", 0, 0);
++	CMPROF_Frame();
++	CMTR_EndFrame();
+ }
+ 
+ /* Drawing */
+ 
+-static void OPENGL_Clear(
++static void OPENGL_INTERNAL_ClearNow(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_ClearOptions options,
+ 	FNA3D_Vec4 *color,
+@@ -1577,6 +1790,49 @@ static void OPENGL_Clear(
+ 	}
+ }
+ 
++#ifdef __vita__
++extern void vglBufferSubDataUnsynchronized(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
++/* In-place NoOverwrite path, on by default (CM_VGL_UNSYNC_SUBDATA=0 turns it off). It flashed while vitaGL put the absolute
++ * attribute offset (SpriteBatch: up to 192 KiB) into GXM's 16-bit attribute offset; vitaGL now keeps the base in the stream pointer. */
++static int CM_unsyncSubData(void)
++{
++	static int v = -1;
++	if (v < 0) { const char *e = SDL_getenv("CM_VGL_UNSYNC_SUBDATA"); v = !(e && e[0] == '0'); }
++	return v;
++}
++extern uint32_t vgl_framecount;
++static uint32_t cm_nooverwrite_hits, cm_nooverwrite_viol;
++static void CM_BufUse(OpenGLBuffer *b, int32_t lo, int32_t hi)
++{
++	if (b == NULL || hi <= lo) return;
++	if (b->cm_frame != vgl_framecount + 1) { b->cm_frame = vgl_framecount + 1; b->cm_lo = lo; b->cm_hi = hi; return; }
++	if (lo < b->cm_lo) b->cm_lo = lo;
++	if (hi > b->cm_hi) b->cm_hi = hi;
++}
++/* 1 when [lo,hi) may be written in place: not read by a draw issued this frame on the current storage */
++static int CM_BufFree(OpenGLBuffer *b, int32_t lo, int32_t hi, int isIndex)
++{
++	cm_nooverwrite_hits++;
++	if (b->cm_frame != vgl_framecount + 1 || hi <= b->cm_lo || lo >= b->cm_hi) return 1;
++	if (++cm_nooverwrite_viol <= 20 || (cm_nooverwrite_viol & 1023) == 0)
++		FNA3D_LogWarn("CM NoOverwrite into bytes in use: %s buffer %u size %d write [%d,%d) in-use [%d,%d) (%u of %u writes)",
++			isIndex ? "index" : "vertex", b->handle, (int) b->size, lo, hi, b->cm_lo, b->cm_hi, cm_nooverwrite_viol, cm_nooverwrite_hits);
++	return 0;
++}
++/* the storage was replaced (glBufferData or vitaGL's copy-on-write): no queued draw reads the new storage */
++static void CM_BufNew(OpenGLBuffer *b) { if (b) b->cm_frame = 0; }
++#define CM_VB_MAX 16
++static struct { OpenGLBuffer *b; int32_t off, stride; } cm_vb[CM_VB_MAX];
++static int cm_vbn;
++static OpenGLBuffer *cm_ib;
++static void CM_MarkDraw(int32_t firstVertex, int32_t numVertices)
++{
++	int i;
++	for (i = 0; i < cm_vbn; i++)
++		CM_BufUse(cm_vb[i].b, (cm_vb[i].off + firstVertex) * cm_vb[i].stride, (cm_vb[i].off + firstVertex + numVertices) * cm_vb[i].stride);
++}
++#endif
++
+ static void OPENGL_DrawIndexedPrimitives(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_PrimitiveType primitiveType,
+@@ -1590,9 +1846,23 @@ static void OPENGL_DrawIndexedPrimitives(
+ ) {
+ 	uint8_t tps;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
++	CMPROF_DRAW();
++#ifdef __vita__
++	CMNC_Draw();
++	{ extern int vglCmTexInfo(unsigned int id, int *w, int *h); int cw = 0, ch = 0, cm = (cmtr_on > 0 && renderer->textures[0]) ? vglCmTexInfo(renderer->textures[0]->handle, &cw, &ch) : -1;
++	CMTR_Add(0, "%s prims=%d tex0=%u %dx%d mem=%d blend=%d efx=%p", "drawi", primitiveCount, renderer->textures[0] ? renderer->textures[0]->handle : 0, cw, ch, cm, (int) renderer->alphaBlendEnable, (void*) renderer->currentEffect); }
++#endif
+ 	OpenGLBuffer *buffer = (OpenGLBuffer*) indices;
+ 
+ 	BindIndexBuffer(renderer, buffer->handle);
++#ifdef __vita__
++	if (CM_unsyncSubData())
++	{
++		CM_MarkDraw(baseVertex + minVertexIndex, numVertices);
++		CM_BufUse(buffer, startIndex * IndexSize(indexElementSize), (startIndex + PrimitiveVerts(primitiveType, primitiveCount)) * IndexSize(indexElementSize));
++	}
++#endif
+ 
+ 	tps = (	renderer->togglePointSprite &&
+ 		primitiveType == FNA3D_PRIMITIVETYPE_POINTLIST_EXT	);
+@@ -1650,6 +1920,8 @@ static void OPENGL_DrawInstancedPrimitives(
+ 
+ 	uint8_t tps;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
++	CMPROF_DRAW();
+ 	OpenGLBuffer *buffer = (OpenGLBuffer*) indices;
+ 
+ 	SDL_assert(renderer->supports_ARB_draw_instanced);
+@@ -1665,7 +1937,7 @@ static void OPENGL_DrawInstancedPrimitives(
+ 	}
+ 
+ 	/* Draw! */
+-	if (renderer->supports_ARB_draw_elements_base_vertex)
++	if (renderer->supports_ARB_draw_elements_base_vertex && renderer->glDrawElementsInstancedBaseVertex != NULL)
+ 	{
+ 		renderer->glDrawElementsInstancedBaseVertex(
+ 			XNAToGL_Primitive[primitiveType],
+@@ -1702,6 +1974,13 @@ static void OPENGL_DrawPrimitives(
+ ) {
+ 	uint8_t tps;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
++	CMPROF_DRAW();
++#ifdef __vita__
++	CMNC_Draw();
++	{ extern int vglCmTexInfo(unsigned int id, int *w, int *h); int cw = 0, ch = 0, cm = (cmtr_on > 0 && renderer->textures[0]) ? vglCmTexInfo(renderer->textures[0]->handle, &cw, &ch) : -1;
++	CMTR_Add(0, "%s prims=%d tex0=%u %dx%d mem=%d blend=%d efx=%p", "draw", primitiveCount, renderer->textures[0] ? renderer->textures[0]->handle : 0, cw, ch, cm, (int) renderer->alphaBlendEnable, (void*) renderer->currentEffect); }
++#endif
+ 
+ 	tps = (	renderer->togglePointSprite &&
+ 		primitiveType == FNA3D_PRIMITIVETYPE_POINTLIST_EXT	);
+@@ -1711,6 +1990,9 @@ static void OPENGL_DrawPrimitives(
+ 		renderer->glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+ 	}
+ 
++#ifdef __vita__
++	if (CM_unsyncSubData()) CM_MarkDraw(vertexStart, PrimitiveVerts(primitiveType, primitiveCount));
++#endif
+ 	/* Draw! */
+ 	renderer->glDrawArrays(
+ 		XNAToGL_Primitive[primitiveType],
+@@ -1733,6 +2015,9 @@ static void OPENGL_SetViewport(FNA3D_Renderer *driverData, FNA3D_Viewport *viewp
+ 	int32_t bbw, bbh;
+ 	FNA3D_Viewport vp = *viewport;
+ 
++#ifdef __vita__
++	CMTR_Add(0, "viewport %d,%d %dx%d rt=%d", viewport->x, viewport->y, viewport->w, viewport->h, renderer->renderTargetBound);
++#endif
+ 	/* Flip viewport when target is not bound */
+ 	if (!renderer->renderTargetBound)
+ 	{
+@@ -2466,6 +2751,14 @@ static void OPENGL_ApplyVertexBufferBindings(
+ 	OpenGLBuffer *buffer;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
+ 
++#ifdef __vita__
++	for (cm_vbn = 0; cm_vbn < numBindings && cm_vbn < CM_VB_MAX; cm_vbn++)
++	{
++		cm_vb[cm_vbn].b = (OpenGLBuffer*) bindings[cm_vbn].vertexBuffer;
++		cm_vb[cm_vbn].off = bindings[cm_vbn].vertexOffset;
++		cm_vb[cm_vbn].stride = bindings[cm_vbn].vertexDeclaration.vertexStride;
++	}
++#endif
+ 	if (renderer->supports_ARB_draw_elements_base_vertex)
+ 	{
+ 		baseVertex = 0;
+@@ -2584,8 +2877,32 @@ static void OPENGL_SetRenderTargets(
+ 	uint8_t isSrgb = 0;
+ 	FNA3D_RenderTargetBinding *rt;
+ 	int32_t i;
++
++#ifdef __vita__
++	if (cm_clear.pending && !renderer->renderTargetBound)
++	{
++		cm_clear.pending = 0; /* backbuffer cleared but never drawn on before switching away */
++		cm_clears_dropped++;
++	}
++	CM_FLUSH_CLEAR(driverData);
++#endif
+ 	GLuint handle;
+ 
++#ifdef __vita__
++	if (numRenderTargets > 0)
++	{
++		OpenGLTexture *cmt = (OpenGLTexture*) renderTargets[0].texture;
++		CMPROF_Mark("RT", renderTargets[0].twod.width, renderTargets[0].twod.height);
++		CMTR_Add(0x1000000u + (uint32_t) renderTargets[0].twod.width * 4096u + (uint32_t) renderTargets[0].twod.height,
++			"RT %dx%d tex=%u preserve=%d", renderTargets[0].twod.width, renderTargets[0].twod.height, cmt ? cmt->handle : 0, preserveTargetContents);
++		(void) cmt;
++	}
++	else
++	{
++		CMPROF_Mark("backbuffer", 0, 0);
++		CMTR_Add(0x2000000u, "BACKBUFFER");
++	}
++#endif
+ 	/* Bind the right framebuffer, if needed */
+ 	if (numRenderTargets <= 0)
+ 	{
+@@ -2782,6 +3099,7 @@ static void OPENGL_ResolveTarget(
+ 	FNA3D_RenderTargetBinding *target
+ ) {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
+ 	GLuint prevBuffer;
+ 	OpenGLTexture *prevTex;
+ 	OpenGLTexture *rtTex = (OpenGLTexture*) target->texture;
+@@ -2921,6 +3239,23 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 			);
+ 
+ 			/* Create and attach the color buffer */
++#ifdef __vita__
++			renderer->backbuffer->opengl.colorAttachment = 0;
++#endif
++#ifdef __vita__
++			/* vitaGL has no color renderbuffers: back the faux backbuffer with a texture */
++			if (renderer->backbuffer->opengl.colorAttachment == 0)
++			{
++				renderer->glGenTextures(1, &renderer->backbuffer->opengl.colorAttachment);
++			}
++			renderer->glBindTexture(GL_TEXTURE_2D, renderer->backbuffer->opengl.colorAttachment);
++			renderer->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, renderer->backbuffer->width, renderer->backbuffer->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++			if (renderer->textures[0] != NULL)
++				renderer->glBindTexture(renderer->textures[0]->target, renderer->textures[0]->handle);
++			else
++				renderer->glBindTexture(GL_TEXTURE_2D, 0);
++			renderer->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, renderer->backbuffer->opengl.colorAttachment, 0);
++#else
+ 			renderer->glGenRenderbuffers(
+ 				1,
+ 				&renderer->backbuffer->opengl.colorAttachment
+@@ -2954,6 +3289,7 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 				GL_RENDERBUFFER,
+ 				renderer->backbuffer->opengl.colorAttachment
+ 			);
++#endif
+ 
+ 			if (renderer->backbuffer->depthFormat == FNA3D_DEPTHFORMAT_NONE)
+ 			{
+@@ -3074,6 +3410,20 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 			}
+ 
+ 			/* Update our color attachment to the new resolution. */
++#ifdef __vita__
++			/* vitaGL has no color renderbuffers: back the faux backbuffer with a texture */
++			if (renderer->backbuffer->opengl.colorAttachment == 0)
++			{
++				renderer->glGenTextures(1, &renderer->backbuffer->opengl.colorAttachment);
++			}
++			renderer->glBindTexture(GL_TEXTURE_2D, renderer->backbuffer->opengl.colorAttachment);
++			renderer->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, renderer->backbuffer->width, renderer->backbuffer->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++			if (renderer->textures[0] != NULL)
++				renderer->glBindTexture(renderer->textures[0]->target, renderer->textures[0]->handle);
++			else
++				renderer->glBindTexture(GL_TEXTURE_2D, 0);
++			renderer->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, renderer->backbuffer->opengl.colorAttachment, 0);
++#else
+ 			renderer->glBindRenderbuffer(
+ 				GL_RENDERBUFFER,
+ 				renderer->backbuffer->opengl.colorAttachment
+@@ -3103,6 +3453,7 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 				GL_RENDERBUFFER,
+ 				renderer->backbuffer->opengl.colorAttachment
+ 			);
++#endif
+ 
+ 			/* Generate/Delete depth/stencil attachment, if needed */
+ 			if (parameters->depthStencilFormat == FNA3D_DEPTHFORMAT_NONE)
+@@ -3217,7 +3568,11 @@ static void OPENGL_INTERNAL_DisposeBackbuffer(OpenGLRenderer *renderer)
+ 
+ 	BindFramebuffer(renderer, renderer->realBackbufferFBO);
+ 	renderer->glDeleteFramebuffers(1, &GLBACKBUFFER.handle);
++#ifdef __vita__
++	renderer->glDeleteTextures(1, &GLBACKBUFFER.colorAttachment);
++#else
+ 	renderer->glDeleteRenderbuffers(1, &GLBACKBUFFER.colorAttachment);
++#endif
+ 	if (GLBACKBUFFER.depthStencilAttachment != 0)
+ 	{
+ 		renderer->glDeleteRenderbuffers(1, &GLBACKBUFFER.depthStencilAttachment);
+@@ -3383,6 +3738,7 @@ static void OPENGL_ReadBackbuffer(
+ 	int32_t pitch, row;
+ 	uint8_t *temp;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
+ 	uint8_t *dataPtr = (uint8_t*) data;
+ 
+ 	prevReadBuffer = renderer->currentReadFramebuffer;
+@@ -3526,6 +3882,7 @@ static inline OpenGLTexture* OPENGL_INTERNAL_CreateTexture(
+ 	result->format = format;
+ 	result->next = NULL;
+ 	result->external = 0;
++	result->cmHalf = 0;
+ 
+ 	BindTexture(renderer, result);
+ 	renderer->glTexParameteri(
+@@ -3592,6 +3949,168 @@ static inline int32_t OPENGL_INTERNAL_Texture_GetPixelStoreAlignment(
+ 	return SDL_min(8, Texture_GetFormatSize(format));
+ }
+ 
++#ifdef __vita__
++/* ---- CM-VITA: half-resolution storage for large DXT textures ----
++ * The game's art is authored for 1280x720 and drawn at 960x544 (75%). Large DXT textures
++ * (power-of-two footprint >= CM_TEX_HALF_MIN_KB, default 1024) are decoded, box-filtered 2x2
++ * and re-encoded as DXT5 at half width and height: a quarter of the GPU memory. Texture2D.Width
++ * and Height stay the original values, so sprite source rectangles are unchanged.
++ * CM_TEX_HALF_MIN_KB=0 turns it off. */
++extern void stb_compress_dxt_block(unsigned char *dest, const unsigned char *src, int alpha, int mode);
++static int cm_half_min_kb = -1;
++static uint32_t CM_Po2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
++static int CM_WantHalf(FNA3D_SurfaceFormat f, int32_t w, int32_t h, int32_t levels)
++{
++	if (cm_half_min_kb < 0) {
++		const char *e = SDL_getenv("CM_TEX_HALF_MIN_KB");
++		cm_half_min_kb = e ? SDL_atoi(e) : 1024;
++	}
++	if (!cm_half_min_kb || levels != 1 || w < 16 || h < 16) return 0;
++	if (f != FNA3D_SURFACEFORMAT_DXT1 && f != FNA3D_SURFACEFORMAT_DXT3 && f != FNA3D_SURFACEFORMAT_DXT5) return 0;
++	return (uint64_t) CM_Po2(w) * CM_Po2(h) * (f == FNA3D_SURFACEFORMAT_DXT1 ? 1 : 2) / 2 >= (uint64_t) cm_half_min_kb * 1024;
++}
++static void CM_Rgb565(uint16_t c, uint8_t *o) { o[0] = ((c >> 11) & 31) * 255 / 31; o[1] = ((c >> 5) & 63) * 255 / 63; o[2] = (c & 31) * 255 / 31; }
++/* decode one DXT block into 16 RGBA texels (row-major 4x4) */
++static void CM_DecodeBlock(FNA3D_SurfaceFormat f, const uint8_t *b, uint8_t out[64])
++{
++	const uint8_t *cb = f == FNA3D_SURFACEFORMAT_DXT1 ? b : b + 8;
++	uint16_t c0 = cb[0] | (cb[1] << 8), c1 = cb[2] | (cb[3] << 8);
++	uint8_t pal[4][4];
++	CM_Rgb565(c0, pal[0]); CM_Rgb565(c1, pal[1]);
++	pal[0][3] = pal[1][3] = 255;
++	int i, k;
++	if (f != FNA3D_SURFACEFORMAT_DXT1 || c0 > c1) {
++		for (k = 0; k < 3; k++) { pal[2][k] = (2 * pal[0][k] + pal[1][k]) / 3; pal[3][k] = (pal[0][k] + 2 * pal[1][k]) / 3; }
++		pal[2][3] = pal[3][3] = 255;
++	} else {
++		for (k = 0; k < 3; k++) { pal[2][k] = (pal[0][k] + pal[1][k]) / 2; pal[3][k] = 0; }
++		pal[2][3] = 255; pal[3][3] = 0;
++	}
++	uint32_t idx = cb[4] | (cb[5] << 8) | (cb[6] << 16) | ((uint32_t) cb[7] << 24);
++	for (i = 0; i < 16; i++) SDL_memcpy(out + i * 4, pal[(idx >> (2 * i)) & 3], 4);
++	if (f == FNA3D_SURFACEFORMAT_DXT3) {
++		for (i = 0; i < 16; i++) { int a = (b[i / 2] >> ((i & 1) * 4)) & 15; out[i * 4 + 3] = a * 17; }
++	} else if (f == FNA3D_SURFACEFORMAT_DXT5) {
++		uint8_t a[8]; a[0] = b[0]; a[1] = b[1];
++		if (a[0] > a[1]) for (k = 1; k < 7; k++) a[k + 1] = ((7 - k) * a[0] + k * a[1]) / 7;
++		else { for (k = 1; k < 5; k++) a[k + 1] = ((5 - k) * a[0] + k * a[1]) / 5; a[6] = 0; a[7] = 255; }
++		uint64_t ai = 0;
++		for (k = 0; k < 6; k++) ai |= (uint64_t) b[2 + k] << (8 * k);
++		for (i = 0; i < 16; i++) out[i * 4 + 3] = a[(ai >> (3 * i)) & 7];
++	}
++}
++/* src: w x h DXT data in format f; returns malloc'd DXT5 data of ((w+1)/2) x ((h+1)/2), size in *outLen */
++static uint8_t *CM_HalveDXT(FNA3D_SurfaceFormat f, const uint8_t *src, int32_t w, int32_t h, int32_t *outLen)
++{
++	const int bsz = f == FNA3D_SURFACEFORMAT_DXT1 ? 8 : 16;
++	const int bw = (w + 3) / 4, bh = (h + 3) / 4;
++	const int hw = (w + 1) / 2, hh = (h + 1) / 2, obw = (hw + 3) / 4, obh = (hh + 3) / 4;
++	const int rw = bw * 4; /* decoded row width in texels */
++	uint8_t *dst = (uint8_t *) SDL_malloc((size_t) obw * obh * 16);
++	uint8_t *rows = (uint8_t *) SDL_malloc((size_t) rw * 8 * 4); /* 8 texel rows = 2 block rows */
++	if (!dst || !rows) { SDL_free(dst); SDL_free(rows); return NULL; }
++	uint8_t blk[64], outb[64];
++	for (int oy = 0; oy < obh; oy++) {
++		/* decode source block rows 2*oy and 2*oy+1 (clamped) */
++		for (int r = 0; r < 2; r++) {
++			int sby = SDL_min(2 * oy + r, bh - 1);
++			for (int bx = 0; bx < bw; bx++) {
++				CM_DecodeBlock(f, src + ((size_t) sby * bw + bx) * bsz, blk);
++				for (int ty = 0; ty < 4; ty++)
++					SDL_memcpy(rows + ((size_t) (r * 4 + ty) * rw + bx * 4) * 4, blk + ty * 16, 16);
++			}
++		}
++		for (int ox = 0; ox < obw; ox++) {
++			for (int ty = 0; ty < 4; ty++)
++				for (int tx = 0; tx < 4; tx++) {
++					int sx = SDL_min((ox * 4 + tx) * 2, rw - 2), sy = ty * 2;
++					const uint8_t *p0 = rows + ((size_t) sy * rw + sx) * 4, *p1 = p0 + (size_t) rw * 4;
++					for (int c = 0; c < 4; c++)
++						outb[(ty * 4 + tx) * 4 + c] = (p0[c] + p0[4 + c] + p1[c] + p1[4 + c] + 2) / 4;
++				}
++			stb_compress_dxt_block(dst + ((size_t) oy * obw + ox) * 16, outb, 1, 0);
++		}
++	}
++	SDL_free(rows);
++	*outLen = obw * obh * 16;
++	return dst;
++}
++static int64_t cm_half_saved;
++/* CM-VITA: half-res conversion done ahead of time on CMPrefetch's worker threads. Entries are keyed by the
++ * address of the level-0 data in the prefetched stream (Texture2DReader uploads straight from it); the upload
++ * takes its entry, and CMNativeStream drops any left in its memory when it is freed. */
++typedef struct { const uint8_t *src; int32_t w, h; FNA3D_SurfaceFormat f; uint8_t *half; int32_t len; } CM_PreHalf;
++#define CM_PREHALF_MAX 64
++static CM_PreHalf cm_prehalf[CM_PREHALF_MAX];
++static SDL_Mutex *cm_prehalf_lock;
++static SDL_AtomicInt cm_prehalf_hits, cm_prehalf_made;
++static void CM_PreHalfInit(void)
++{
++	static SDL_AtomicInt once;
++	if (SDL_CompareAndSwapAtomicInt(&once, 0, 1)) cm_prehalf_lock = SDL_CreateMutex();
++	while (cm_prehalf_lock == NULL) SDL_Delay(1);
++}
++/* worker threads: returns 1 when an entry was made */
++FNA3DAPI int CM_PrehalveDXT(const uint8_t *src, int32_t format, int32_t w, int32_t h, int32_t levels)
++{
++	FNA3D_SurfaceFormat f = (FNA3D_SurfaceFormat) format;
++	int32_t len = 0, i;
++	uint8_t *half;
++	if (src == NULL || !CM_WantHalf(f, w, h, levels)) return 0;
++	half = CM_HalveDXT(f, src, w, h, &len);
++	if (half == NULL) return 0;
++	CM_PreHalfInit();
++	SDL_LockMutex(cm_prehalf_lock);
++	for (i = 0; i < CM_PREHALF_MAX && cm_prehalf[i].src != NULL; i++);
++	if (i < CM_PREHALF_MAX)
++	{
++		cm_prehalf[i].src = src; cm_prehalf[i].w = w; cm_prehalf[i].h = h; cm_prehalf[i].f = f;
++		cm_prehalf[i].half = half; cm_prehalf[i].len = len;
++		half = NULL;
++	}
++	SDL_UnlockMutex(cm_prehalf_lock);
++	if (half != NULL) { SDL_free(half); return 0; }
++	SDL_AddAtomicInt(&cm_prehalf_made, 1);
++	return 1;
++}
++/* CMNativeStream.Dispose: forget entries whose data lived in [start, end) */
++FNA3DAPI void CM_PrehalveForget(const uint8_t *start, const uint8_t *end)
++{
++	int i;
++	if (cm_prehalf_lock == NULL) return;
++	SDL_LockMutex(cm_prehalf_lock);
++	for (i = 0; i < CM_PREHALF_MAX; i++)
++		if (cm_prehalf[i].src != NULL && cm_prehalf[i].src >= start && cm_prehalf[i].src < end)
++		{
++			SDL_free(cm_prehalf[i].half);
++			SDL_zero(cm_prehalf[i]);
++		}
++	SDL_UnlockMutex(cm_prehalf_lock);
++}
++static uint8_t *CM_TakePreHalf(const uint8_t *src, FNA3D_SurfaceFormat f, int32_t w, int32_t h, int32_t *len)
++{
++	uint8_t *r = NULL;
++	int i;
++	if (cm_prehalf_lock == NULL) return NULL;
++	SDL_LockMutex(cm_prehalf_lock);
++	for (i = 0; i < CM_PREHALF_MAX; i++)
++		if (cm_prehalf[i].src == src && cm_prehalf[i].w == w && cm_prehalf[i].h == h && cm_prehalf[i].f == f)
++		{
++			r = cm_prehalf[i].half; *len = cm_prehalf[i].len;
++			SDL_zero(cm_prehalf[i]);
++			break;
++		}
++	SDL_UnlockMutex(cm_prehalf_lock);
++	if (r != NULL)
++	{
++		int n = SDL_AddAtomicInt(&cm_prehalf_hits, 1) + 1;
++		if ((n % 16) == 1)
++			FNA3D_LogInfo("CM-VITA half-res DXT: %d conversions done ahead on the prefetch workers (%d made)", n, SDL_GetAtomicInt(&cm_prehalf_made));
++	}
++	return r;
++}
++#endif
++
+ static FNA3D_Texture* OPENGL_CreateTexture2D(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_SurfaceFormat format,
+@@ -3631,8 +4150,40 @@ static FNA3D_Texture* OPENGL_CreateTexture2D(
+ 
+ 	glFormat = XNAToGL_TextureFormat[format];
+ 	glInternalFormat = XNAToGL_TextureInternalFormat[format];
++#ifdef __vita__
++	if (glFormat == GL_COMPRESSED_TEXTURE_FORMATS && CM_WantHalf(format, width, height, levelCount))
++	{
++		result->cmHalf = 1;
++		renderer->glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
++			(width + 1) / 2, (height + 1) / 2, 0, ((width + 1) / 2 + 3) / 4 * (((height + 1) / 2 + 3) / 4) * 16, NULL);
++		cm_half_saved += (int64_t) CM_Po2(width) * CM_Po2(height) * (format == FNA3D_SURFACEFORMAT_DXT1 ? 1 : 2) / 2
++			- (int64_t) CM_Po2((width + 1) / 2) * CM_Po2((height + 1) / 2);
++		{
++			static int n;
++			if ((++n % 16) == 1)
++				FNA3D_LogInfo("CM-VITA half-res DXT: %d textures so far (latest %dx%d), about %d MiB of GPU memory saved", n, width, height, (int) (cm_half_saved >> 20));
++		}
++	}
++	else
++#endif
+ 	if (glFormat == GL_COMPRESSED_TEXTURE_FORMATS)
+ 	{
++#ifdef __vita__
++		{
++			/* allocate the whole mip chain with level 0 (vitaGL would otherwise grow it level by level) */
++			extern void vglSetNextCompressedLevels(int levels);
++			static int cm_n, cm_mipped; static int64_t cm_base, cm_mips;
++			int64_t b0 = 0, bm = 0;
++			for (i = 0; i < levelCount; i += 1) {
++				int64_t lb = (int64_t) ((SDL_max(width >> i, 1) + 3) / 4) * ((SDL_max(height >> i, 1) + 3) / 4) * Texture_GetFormatSize(format);
++				if (i == 0) b0 = lb; else bm += lb;
++			}
++			cm_n++; cm_base += b0; cm_mips += bm; if (levelCount > 1) cm_mipped++;
++			if (levelCount > 1 && (cm_mipped % 10) == 1)
++				FNA3D_LogInfo("CM-VITA compressed textures: %d (%d with mips), base %d MiB, mip levels %d MiB", cm_n, cm_mipped, (int) (cm_base >> 20), (int) (cm_mips >> 20));
++			vglSetNextCompressedLevels(levelCount);
++		}
++#endif
+ 		for (i = 0; i < levelCount; i += 1)
+ 		{
+ 			levelWidth = SDL_max(width >> i, 1);
+@@ -3912,6 +4463,42 @@ static void OPENGL_SetTextureData2D(
+ 		 * compressed textures.
+ 		 * -flibit
+ 		 */
++#ifdef __vita__
++		static GLenum (*cm_glGetError)(void) = NULL;
++		GLenum cm_prev_err = 0;
++		if (cm_glGetError == NULL)
++		{
++			cm_glGetError = (GLenum (*)(void)) SDL_GL_GetProcAddress("glGetError");
++		}
++		if (cm_glGetError)
++		{
++			GLenum e;
++			while ((e = cm_glGetError()) != 0) cm_prev_err = e; /* drain errors from earlier calls */
++		}
++#endif
++#ifdef __vita__
++		if (glTexture->cmHalf)
++		{
++			int32_t hl = 0;
++			uint8_t *half;
++			if (level != 0 || x != 0 || y != 0 || w != glTexture->twod.width || h != glTexture->twod.height)
++			{
++				static int warned;
++				if (warned++ < 8)
++					FNA3D_LogWarn("CM-VITA half-res DXT: partial upload ignored (level %d, %dx%d at %d,%d)", level, w, h, x, y);
++				return;
++			}
++			half = CM_TakePreHalf((const uint8_t *) data, glTexture->format, w, h, &hl);
++			if (half == NULL) half = CM_HalveDXT(glTexture->format, (const uint8_t *) data, w, h, &hl);
++			if (half != NULL)
++			{
++				renderer->glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (w + 1) / 2, (h + 1) / 2,
++					GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, hl, half);
++				SDL_free(half);
++			}
++			return;
++		}
++#endif
+ 		renderer->glCompressedTexSubImage2D(
+ 			GL_TEXTURE_2D,
+ 			level,
+@@ -3923,6 +4510,21 @@ static void OPENGL_SetTextureData2D(
+ 			dataLength,
+ 			data
+ 		);
++#ifdef __vita__
++		/* CM-VITA: report compressed uploads vitaGL rejects (they render black) */
++		{
++			GLenum err = cm_glGetError ? cm_glGetError() : 0;
++			static int reported = 0;
++			if (err != 0 && reported < 64)
++			{
++				reported += 1;
++				FNA3D_LogWarn(
++					"CM-VITA texture upload failed: GL error 0x%x (pending before: 0x%x), level %d, %dx%d at %d,%d, format %d (GL 0x%x), %d bytes",
++					err, cm_prev_err, level, w, h, x, y, glTexture->format, XNAToGL_TextureInternalFormat[glTexture->format], dataLength
++				);
++			}
++		}
++#endif
+ 	}
+ 	else
+ 	{
+@@ -4153,6 +4755,7 @@ static void OPENGL_GetTextureData2D(
+ 	int32_t dataLength
+ ) {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	CM_FLUSH_CLEAR(driverData);
+ 	OpenGLTexture *glTexture;
+ 	GLenum glFormat;
+ 	int32_t glFormatSize;
+@@ -4614,6 +5217,7 @@ static void OPENGL_AddDisposeVertexBuffer(
+ 	}
+ }
+ 
++
+ static void OPENGL_SetVertexBufferData(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_Buffer *buffer,
+@@ -4646,6 +5250,30 @@ static void OPENGL_SetVertexBufferData(
+ 
+ 	/* FIXME: Staging buffer for elementSizeInBytes < vertexStride! */
+ 
++#ifdef __vita__
++	/* CM-VITA: NoOverwrite writes go straight into the buffer (vitaGL's glBufferSubData copies the whole buffer
++	 * per call once it has been drawn from this frame) */
++	if (options == FNA3D_SETDATAOPTIONS_NOOVERWRITE && CM_unsyncSubData() && glBuffer->dynamic != GL_STATIC_DRAW &&
++		!CM_BufFree(glBuffer, offsetInBytes, offsetInBytes + elementCount * vertexStride, 0))
++	{
++		/* the bytes are read by a draw already issued this frame: vitaGL's glBufferSubData moves the buffer to
++		 * new storage (copy-on-write), which keeps the queued draws intact */
++		renderer->glBufferSubData(GL_ARRAY_BUFFER, (GLintptr) offsetInBytes, (GLsizeiptr) (elementCount * vertexStride), data);
++		CM_BufNew(glBuffer);
++		return;
++	}
++	if (options == FNA3D_SETDATAOPTIONS_NOOVERWRITE && CM_unsyncSubData() && glBuffer->dynamic != GL_STATIC_DRAW)
++	{
++		vglBufferSubDataUnsynchronized(
++			GL_ARRAY_BUFFER,
++			(GLintptr) offsetInBytes,
++			(GLsizeiptr) (elementCount * vertexStride),
++			data
++		);
++		return;
++	}
++#endif
++
+ 	if (	options == FNA3D_SETDATAOPTIONS_NOOVERWRITE &&
+ 		renderer->supports_ARB_map_buffer_range	)
+ 	{
+@@ -4671,6 +5299,9 @@ static void OPENGL_SetVertexBufferData(
+ 			NULL,
+ 			glBuffer->dynamic
+ 		);
++#ifdef __vita__
++		CM_BufNew(glBuffer);
++#endif
+ 	}
+ 
+ 	renderer->glBufferSubData(
+@@ -4847,6 +5478,28 @@ static void OPENGL_SetIndexBufferData(
+ 
+ 	BindIndexBuffer(renderer, glBuffer->handle);
+ 
++#ifdef __vita__
++	if (options == FNA3D_SETDATAOPTIONS_NOOVERWRITE && CM_unsyncSubData() && glBuffer->dynamic != GL_STATIC_DRAW &&
++		!CM_BufFree(glBuffer, offsetInBytes, offsetInBytes + dataLength, 1))
++	{
++		/* the bytes are read by a draw already issued this frame: vitaGL's glBufferSubData moves the buffer to
++		 * new storage (copy-on-write), which keeps the queued draws intact */
++		renderer->glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (GLintptr) offsetInBytes, (GLsizeiptr) dataLength, data);
++		CM_BufNew(glBuffer);
++		return;
++	}
++	if (options == FNA3D_SETDATAOPTIONS_NOOVERWRITE && CM_unsyncSubData() && glBuffer->dynamic != GL_STATIC_DRAW)
++	{
++		vglBufferSubDataUnsynchronized(
++			GL_ELEMENT_ARRAY_BUFFER,
++			(GLintptr) offsetInBytes,
++			(GLsizeiptr) dataLength,
++			data
++		);
++		return;
++	}
++#endif
++
+ 	if (	options == FNA3D_SETDATAOPTIONS_NOOVERWRITE &&
+ 		renderer->supports_ARB_map_buffer_range	)
+ 	{
+@@ -4872,6 +5525,9 @@ static void OPENGL_SetIndexBufferData(
+ 			NULL,
+ 			glBuffer->dynamic
+ 		);
++#ifdef __vita__
++		CM_BufNew(glBuffer);
++#endif
+ 	}
+ 
+ 	renderer->glBufferSubData(
+@@ -5347,6 +6003,10 @@ static uint8_t OPENGL_SupportsHardwareInstancing(FNA3D_Renderer *driverData)
+ static uint8_t OPENGL_SupportsNoOverwrite(FNA3D_Renderer *driverData)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++#ifdef __vita__
++	/* CM-VITA: NoOverwrite writes are done in place by vglBufferSubDataUnsynchronized (see SetVertexBufferData) */
++	if (CM_unsyncSubData()) return 1;
++#endif
+ 	return renderer->supports_ARB_map_buffer_range;
+ }
+ 
+@@ -5544,6 +6204,15 @@ static inline void LoadEntryPoints(
+ #pragma GCC diagnostic ignored "-Wpedantic"
+ 	#include "FNA3D_Driver_OpenGL_glfuncs.h"
+ #pragma GCC diagnostic pop
++#ifdef __vita__
++	/* CM-VITA: vitaGL (CM patch) applies the base vertex through the stream pointers, so attribute
++	 * pointers need not be re-set for every SpriteBatch draw. CM_BASEVERTEX=0 restores the old path. */
++	{
++		const char *e = SDL_getenv("CM_BASEVERTEX");
++		renderer->supports_ARB_draw_elements_base_vertex = (renderer->glDrawRangeElementsBaseVertex != NULL && !(e && e[0] == '0'));
++		FNA3D_LogInfo("CM base vertex draws: %s", renderer->supports_ARB_draw_elements_base_vertex ? "on" : "off");
++	}
++#endif
+ 
+ 	/* Weeding out the GeForce FX cards... */
+ 	if (!renderer->supports_BaseGL)
+@@ -6170,8 +6839,9 @@ FNA3D_Device* OPENGL_CreateDevice(
+ 
+ 	/* Initialize vertex attribute state arrays */
+ 	renderer->ldBaseVertex = -1;
++	numAttributes = 16; /* CM-VITA: defaults in case the query is unsupported (value left untouched) */
+ 	renderer->glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &numAttributes);
+-	numAttributes = SDL_min(numAttributes, MAX_VERTEX_ATTRIBUTES);
++	numAttributes = SDL_max(1, SDL_min(numAttributes, MAX_VERTEX_ATTRIBUTES));
+ 	for (i = 0; i < numAttributes; i += 1)
+ 	{
+ 		renderer->attributes[i].currentBuffer = 0;
+@@ -6188,8 +6858,10 @@ FNA3D_Device* OPENGL_CreateDevice(
+ 	renderer->numVertexAttributes = numAttributes;
+ 
+ 	/* Initialize render target FBO and state arrays */
++	numAttachments = 1; /* CM-VITA: vitaGL rejects GL_MAX_DRAW_BUFFERS and leaves the value untouched; an
++	                     * uninitialized (negative) count made drawBuffersArray[numAttachments] write out of bounds */
+ 	renderer->glGetIntegerv(GL_MAX_DRAW_BUFFERS, &numAttachments);
+-	numAttachments = SDL_min(numAttachments, MAX_RENDERTARGET_BINDINGS);
++	numAttachments = SDL_max(1, SDL_min(numAttachments, MAX_RENDERTARGET_BINDINGS));
+ 	for (i = 0; i < numAttachments; i += 1)
+ 	{
+ 		renderer->attachments[i] = 0;

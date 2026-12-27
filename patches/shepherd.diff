@@ -1,0 +1,18 @@
+diff --git a/vita/hello/check_aot_guids.py b/vita/hello/check_aot_guids.py
+index f6e8c25..657b67c 100755
+--- a/vita/hello/check_aot_guids.py
++++ b/vita/hello/check_aot_guids.py
+@@ -41,7 +41,12 @@ def tables(sfile):
+         i=txt.index('\n'+lbl)
+         if lbl=='assembly_guid:':
+             out['__self__']=re.search(r'\.string "([^"]*)"',txt[i:i+200]).group(1); continue
+-        j=txt.index('\n.text',i+5); bs=bytes(int(x) for x in re.findall(r'\d+',' '.join(l[6:] for l in txt[i:j].splitlines() if l.strip().startswith('.byte'))))
++        ls=[]
++        for l in txt[i+1:].splitlines()[1:]:
++            if not l.strip(): continue
++            if not l.strip().startswith('.byte'): break
++            ls.append(l.strip()[6:])
++        bs=bytes(int(x) for x in re.findall(r'\d+',' '.join(ls)))
+         n=struct.unpack_from('<I',bs,0)[0]; parts=[x.decode() for x in bs[4:].split(b'\0') if x]
+         gre=re.compile(r'^[0-9A-F]{8}-[0-9A-F]{4}-')
+         for k,x in enumerate(parts):

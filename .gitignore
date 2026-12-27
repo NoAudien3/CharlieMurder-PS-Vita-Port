@@ -1,0 +1,18 @@
+# build output
+bin/
+obj/
+out/
+*.o
+*.a
+*.elf
+*.velf
+*.self
+*.vpk
+eboot.bin
+# never commit game files
+*.xnb
+*.xwb
+*.xsb
+*.xgs
+CharlieMurder.exe
+Content/

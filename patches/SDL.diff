@@ -1,0 +1,658 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9da960a..9fe8377 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -440,6 +440,7 @@ dep_option(SDL_EXAMPLES_LINK_SHARED "link examples to shared SDL library" "${SDL
+ if(VITA)
+   set_option(VIDEO_VITA_PIB  "Build with PSVita piglet gles2 support" OFF)
+   set_option(VIDEO_VITA_PVR  "Build with PSVita PVR gles/gles2 support" OFF)
++  set_option(VIDEO_VITA_VGL  "Build with PSVita vitaGL OpenGL support (CM-VITA)" OFF)
+ endif()
+ 
+ if(DOS)
+@@ -3349,6 +3350,14 @@ elseif(VITA)
+       endif()
+     endif()
+ 
++    if(VIDEO_VITA_VGL)
++      # CM-VITA: OpenGL through vitaGL; the app links vitaGL itself (vitaGL, vitashark, SceShaccCg...)
++      set(SDL_VIDEO_OPENGL 1)
++      set(HAVE_OPENGL TRUE)
++      set(HAVE_VIDEO_VITA_VGL ON)
++      set(SDL_VIDEO_VITA_VGL 1)
++    endif()
++
+     if(VIDEO_VITA_PVR)
+       check_include_file(gpu_es4/psp2_pvr_hint.h HAVE_PVR_H)
+       if(HAVE_PVR_H)
+diff --git a/include/build_config/SDL_build_config.h.cmake b/include/build_config/SDL_build_config.h.cmake
+index 1f1ad72..c1b0029 100644
+--- a/include/build_config/SDL_build_config.h.cmake
++++ b/include/build_config/SDL_build_config.h.cmake
+@@ -595,6 +595,7 @@
+ #cmakedefine SDL_VIDEO_VITA_PIB 1
+ #cmakedefine SDL_VIDEO_VITA_PVR 1
+ #cmakedefine SDL_VIDEO_VITA_PVR_OGL 1
++#cmakedefine SDL_VIDEO_VITA_VGL 1
+ 
+ #cmakedefine SDL_EMSCRIPTEN_PERSISTENT_PATH_STRING "@SDL_EMSCRIPTEN_PERSISTENT_PATH_STRING@"
+ 
+diff --git a/src/joystick/SDL_gamepad.c b/src/joystick/SDL_gamepad.c
+index 4e995aa..db7c459 100644
+--- a/src/joystick/SDL_gamepad.c
++++ b/src/joystick/SDL_gamepad.c
+@@ -4456,3 +4456,108 @@ const char *SDL_GetGamepadAppleSFSymbolsNameForAxis(SDL_Gamepad *gamepad, SDL_Ga
+ #endif
+     return result;
+ }
++
++/* CM-VITA: the whole gamepad state in one call. FNA reads 21 buttons and 6 axes per frame through separate
++ * SDL_GetGamepadButton/Axis calls; on the Vita each costs ~35 us (locking and object validation per call), almost
++ * 1 ms per frame. Same mapping rules as SDL_GetGamepadButton and SDL_GetGamepadAxis, done once under one lock. */
++SDL_DECLSPEC bool SDLCALL SDL_CM_GetGamepadState(SDL_Gamepad *gamepad, Uint32 *buttons, Sint16 *axes);
++bool SDL_CM_GetGamepadState(SDL_Gamepad *gamepad, Uint32 *buttons, Sint16 *axes)
++{
++    Uint32 mask = 0;
++    Sint16 ax[SDL_GAMEPAD_AXIS_COUNT];
++    bool ax_set[SDL_GAMEPAD_AXIS_COUNT];
++    SDL_memset(ax, 0, sizeof(ax));
++    SDL_memset(ax_set, 0, sizeof(ax_set));
++
++    SDL_LockJoysticks();
++    {
++        int i;
++        SDL_Joystick *joy;
++        CHECK_GAMEPAD_MAGIC(gamepad, false);
++        joy = gamepad->joystick;
++        for (i = 0; i < gamepad->num_bindings; ++i) {
++            const SDL_GamepadBinding *binding = &gamepad->bindings[i];
++            if (binding->output_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
++                bool pressed = false;
++                if (binding->output.button < 0 || binding->output.button >= 32) {
++                    continue;
++                }
++                if (binding->input_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
++                    int a = binding->input.axis.axis;
++                    int value = (a >= 0 && a < joy->naxes) ? joy->axes[a].value : 0;
++                    int threshold = binding->input.axis.axis_min + (binding->input.axis.axis_max - binding->input.axis.axis_min) / 2;
++                    if (binding->input.axis.axis_min < binding->input.axis.axis_max) {
++                        if (value >= binding->input.axis.axis_min && value <= binding->input.axis.axis_max) {
++                            pressed = (value >= threshold);
++                        }
++                    } else {
++                        if (value >= binding->input.axis.axis_max && value <= binding->input.axis.axis_min) {
++                            pressed = (value <= threshold);
++                        }
++                    }
++                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
++                    int b = binding->input.button;
++                    pressed = (b >= 0 && b < joy->nbuttons) ? joy->buttons[b] : false;
++                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
++                    int h = binding->input.hat.hat;
++                    int hat_mask = (h >= 0 && h < joy->nhats) ? joy->hats[h] : 0;
++                    pressed = ((hat_mask & binding->input.hat.hat_mask) != 0);
++                }
++                if (pressed) {
++                    mask |= (1u << binding->output.button);
++                }
++            } else if (binding->output_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
++                int out = binding->output.axis.axis;
++                int value = 0;
++                bool valid_input_range, valid_output_range;
++                if (out < 0 || out >= SDL_GAMEPAD_AXIS_COUNT || ax_set[out]) {
++                    continue;
++                }
++                if (binding->input_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
++                    const int input_axis = binding->input.axis.axis;
++                    if (input_axis < 0 || input_axis >= joy->naxes) {
++                        continue;
++                    }
++                    value = joy->axes[input_axis].value;
++                    if (binding->input.axis.axis_min < binding->input.axis.axis_max) {
++                        valid_input_range = (value >= binding->input.axis.axis_min && value <= binding->input.axis.axis_max);
++                    } else {
++                        valid_input_range = (value >= binding->input.axis.axis_max && value <= binding->input.axis.axis_min);
++                    }
++                    if (valid_input_range) {
++                        if (binding->input.axis.axis_min != binding->output.axis.axis_min || binding->input.axis.axis_max != binding->output.axis.axis_max) {
++                            float normalized_value = (float)(value - binding->input.axis.axis_min) / (binding->input.axis.axis_max - binding->input.axis.axis_min);
++                            value = binding->output.axis.axis_min + (int)(normalized_value * (binding->output.axis.axis_max - binding->output.axis.axis_min));
++                        }
++                    } else {
++                        value = 0;
++                    }
++                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
++                    int b = binding->input.button;
++                    if (b >= 0 && b < joy->nbuttons && joy->buttons[b]) {
++                        value = binding->output.axis.axis_max;
++                    }
++                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
++                    int h = binding->input.hat.hat;
++                    int hat_mask = (h >= 0 && h < joy->nhats) ? joy->hats[h] : 0;
++                    if (hat_mask & binding->input.hat.hat_mask) {
++                        value = binding->output.axis.axis_max;
++                    }
++                }
++                if (binding->output.axis.axis_min < binding->output.axis.axis_max) {
++                    valid_output_range = (value >= binding->output.axis.axis_min && value <= binding->output.axis.axis_max);
++                } else {
++                    valid_output_range = (value >= binding->output.axis.axis_max && value <= binding->output.axis.axis_min);
++                }
++                if (value != 0 && valid_output_range) {
++                    ax[out] = (Sint16)value;
++                    ax_set[out] = true;
++                }
++            }
++        }
++    }
++    SDL_UnlockJoysticks();
++    *buttons = mask;
++    SDL_memcpy(axes, ax, sizeof(Sint16) * 6);
++    return true;
++}
+diff --git a/src/joystick/vita/SDL_sysjoystick.c b/src/joystick/vita/SDL_sysjoystick.c
+index 4797828..74774ad 100644
+--- a/src/joystick/vita/SDL_sysjoystick.c
++++ b/src/joystick/vita/SDL_sysjoystick.c
+@@ -25,6 +25,7 @@
+ // This is the PSVita implementation of the SDL joystick API
+ #include <psp2/types.h>
+ #include <psp2/ctrl.h>
++#include <psp2/touch.h>
+ #include <psp2/kernel/threadmgr.h>
+ 
+ #include <stdio.h> // For the definition of NULL
+@@ -180,6 +181,40 @@ static bool VITA_JoystickOpen(SDL_Joystick *joystick, SDL_JoystickDevice *device
+     return true;
+ }
+ 
++static int cm_trigger_touch_back;
++static int cm_stick_touch_back;
++/* CM-VITA: which touch surface acts as LT/RT: 0 front screen, 1 rear touch pad (set from the game's settings menu) */
++SDL_DECLSPEC void SDLCALL SDL_CM_SetTriggerTouchPort(int back);
++void SDL_CM_SetTriggerTouchPort(int back)
++{
++    /* one setting moves all touch buttons: LT/RT and L3/R3 share the chosen surface */
++    cm_trigger_touch_back = back ? 1 : 0;
++    cm_stick_touch_back = cm_trigger_touch_back;
++}
++/* CM-VITA: which touch surface acts as L3/R3 (stick clicks): 0 front screen, 1 rear touch pad */
++SDL_DECLSPEC void SDLCALL SDL_CM_SetStickTouchPort(int back);
++void SDL_CM_SetStickTouchPort(int back)
++{
++    cm_stick_touch_back = back ? 1 : 0;
++}
++
++/* active area of a touch panel (the rear pad is smaller than the screen) */
++static void CM_TouchArea(int port, int *x0, int *y0, int *x1, int *y1)
++{
++    static int have[2];
++    static int a[2][4];
++    if (!have[port]) {
++        SceTouchPanelInfo info;
++        if (sceTouchGetPanelInfo(port ? SCE_TOUCH_PORT_BACK : SCE_TOUCH_PORT_FRONT, &info) >= 0 && info.maxAaX > info.minAaX && info.maxAaY > info.minAaY) {
++            a[port][0] = info.minAaX; a[port][1] = info.minAaY; a[port][2] = info.maxAaX; a[port][3] = info.maxAaY;
++        } else {
++            a[port][0] = 0; a[port][1] = 0; a[port][2] = 1919; a[port][3] = 1087;
++        }
++        have[port] = 1;
++    }
++    *x0 = a[port][0]; *y0 = a[port][1]; *x1 = a[port][2]; *y1 = a[port][3];
++}
++
+ static void VITA_JoystickUpdate(SDL_Joystick *joystick)
+ {
+     struct joystick_hwdata *hwdata = joystick->hwdata;
+@@ -210,6 +245,40 @@ static void VITA_JoystickUpdate(SDL_Joystick *joystick)
+     lt = pad->lt;
+     rt = pad->rt;
+ 
++    /* CM-VITA: the Vita has no analogue triggers or stick clicks. On the first pad, the left/right half of a touch
++     * surface is LT/RT and L3/R3: triggers on the front screen or the rear pad (SDL_CM_SetTriggerTouchPort), stick
++     * clicks likewise (SDL_CM_SetStickTouchPort). When both are on the same surface, its bottom third is L3/R3 and
++     * the rest LT/RT. */
++    if (index == 0) {
++        int port;
++        for (port = 0; port < 2; port++) {
++            const int trig = (cm_trigger_touch_back == port), stick = (cm_stick_touch_back == port);
++            SceTouchData touch;
++            int x0, y0, x1, y1, xmid, ystick;
++            if (!trig && !stick) {
++                continue;
++            }
++            if (sceTouchPeek(port ? SCE_TOUCH_PORT_BACK : SCE_TOUCH_PORT_FRONT, &touch, 1) <= 0) {
++                continue;
++            }
++            CM_TouchArea(port, &x0, &y0, &x1, &y1);
++            xmid = (x0 + x1) / 2;
++            ystick = (trig && stick) ? y0 + ((y1 - y0) * 2) / 3 : y0;
++            for (i = 0; i < touch.reportNum; i++) {
++                const int left = touch.report[i].x < xmid;
++                if (stick && touch.report[i].y >= ystick) {
++                    buttons |= left ? SCE_CTRL_L3 : SCE_CTRL_R3;
++                } else if (trig) {
++                    if (left) {
++                        lt = 255;
++                    } else {
++                        rt = 255;
++                    }
++                }
++            }
++        }
++    }
++
+     // Axes
+ 
+     if (hwdata->old_lx != lx) {
+diff --git a/src/video/vita/SDL_vitavgl.c b/src/video/vita/SDL_vitavgl.c
+new file mode 100644
+index 0000000..65fee03
+--- /dev/null
++++ b/src/video/vita/SDL_vitavgl.c
+@@ -0,0 +1,367 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++/*
++ * CM-VITA: OpenGL contexts through vitaGL (Rinnegatamante/vitaGL) instead of
++ * PIB/PVR. vitaGL owns sceGxm, the display queue and its memory pools; SDL
++ * keeps windowing, input and timing. Memory pools are sized from hints so the
++ * port can budget RAM/CDRAM against the managed runtime:
++ *   SDL_VITA_VGL_RAM_POOL_MB      (default 48)
++ *   SDL_VITA_VGL_CDRAM_POOL_MB    (default 96)
++ *   SDL_VITA_VGL_PHYCONT_POOL_MB  (default 16)
++ *   SDL_VITA_VGL_LEGACY_POOL_KB   (default 0: no immediate-mode pool)
++ */
++#if defined(SDL_VIDEO_DRIVER_VITA) && defined(SDL_VIDEO_VITA_VGL)
++
++#include <vitaGL.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/sysmem.h>
++#include "SDL_vitavideo.h"
++
++static bool vgl_initialized = false;
++
++/* CM-VITA: CM_GPU_BENCH=1 times simple GPU passes once at start-up, to find the fixed cost of a pass
++ * (scene begin/end) versus per-pixel cost. Each case is drawn REPS times, each in its own scene, then glFinish. */
++extern void cm_vgl_log(const char *fmt, ...);
++static void CM_GpuBench(void)
++{
++    enum { REPS = 20 };
++    static const GLfloat quad[] = { -1, -1, 0,  1, -1, 0,  -1, 1, 0,  1, 1, 0 };
++    static const GLfloat uv[] = { 0, 0, 1, 0, 0, 1, 1, 1 };
++    GLuint tex[3], fbo[2];
++    const int sz[3][2] = { { 960, 544 }, { 240, 136 }, { 960, 544 } };
++    glGenTextures(3, tex);
++    for (int i = 0; i < 3; i++) {
++        glBindTexture(GL_TEXTURE_2D, tex[i]);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sz[i][0], sz[i][1], 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    }
++    glGenFramebuffers(2, fbo);
++    for (int i = 0; i < 2; i++) {
++        glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
++    }
++    glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
++    glEnableClientState(GL_VERTEX_ARRAY); glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glVertexPointer(3, GL_FLOAT, 0, quad); glTexCoordPointer(2, GL_FLOAT, 0, uv);
++    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
++    for (int pass = 0; pass < 3; pass++)
++    for (int c = 0; c < 8; c++) {
++        /* c: 0 clear-only 960 | 1 flat quad 960 | 2 textured quad 960 (src 960) | 3 textured x4 960 |
++         *    4 clear-only 240 | 5 textured quad 240 (src 960) | 6 two fbo switches only | 7 textured quad 960 to backbuffer */
++        const int target = (c >= 4 && c <= 5) ? 1 : 0;
++        glFinish();
++        unsigned long long t0 = sceKernelGetProcessTimeWide();
++        for (int r = 0; r < REPS; r++) {
++            if (c == 7) glBindFramebuffer(GL_FRAMEBUFFER, 0);
++            else if (c == 6) { glBindFramebuffer(GL_FRAMEBUFFER, fbo[r & 1]); }
++            else glBindFramebuffer(GL_FRAMEBUFFER, fbo[target]);
++            glViewport(0, 0, sz[target][0], sz[target][1]);
++            if (c == 0 || c == 4) { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); }
++            if (c == 1) { glDisable(GL_TEXTURE_2D); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); }
++            if (c == 2 || c == 3 || c == 5 || c == 7) {
++                glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex[2]);
++                for (int k = 0; k < (c == 3 ? 4 : 1); k++) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++            }
++            /* force a scene end each rep: bind the other FBO briefly */
++            glBindFramebuffer(GL_FRAMEBUFFER, fbo[target ^ 1]);
++            if (pass != 2) glFinish();
++        }
++        if (pass == 2) glFinish();
++        unsigned long long t1 = sceKernelGetProcessTimeWide();
++        cm_vgl_log("GPUBENCH %s case %d: %.3f ms per pass\n", pass == 2 ? "batched(one glFinish)" : "finish-each", c, (double)(t1 - t0) / 1000.0 / REPS);
++    }
++    /* VRAM vs RAM texture sampling, 4 blended full-screen layers per pass (blending defeats hidden-surface removal) */
++    {
++        extern int vglCmMoveTex(GLuint id, int type);
++        GLuint big;
++        static uint32_t px[1024 * 1024];
++        for (int i = 0; i < 1024 * 1024; i++) px[i] = 0x80000000u | (i * 2654435761u >> 8);
++        glGenTextures(1, &big);
++        glBindTexture(GL_TEXTURE_2D, big);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++        glEnable(GL_TEXTURE_2D);
++        for (int m = 0; m < 4; m++) {
++            int moved = vglCmMoveTex(big, (m & 1) ? 1 : 0);
++            glFinish();
++            unsigned long long t0 = sceKernelGetProcessTimeWide();
++            for (int r = 0; r < REPS; r++) {
++                glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
++                glViewport(0, 0, 960, 544);
++                glBindTexture(GL_TEXTURE_2D, big);
++                for (int k = 0; k < 4; k++) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++                glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
++            }
++            glFinish();
++            unsigned long long t1 = sceKernelGetProcessTimeWide();
++            cm_vgl_log("GPUBENCH tex in %s (moved %d): 4 blended 960x544 layers %.3f ms per pass\n", (m & 1) ? "RAM" : "VRAM", moved, (double)(t1 - t0) / 1000.0 / REPS);
++        }
++        /* same texture (VRAM), 4 full-screen layers: blending off vs on, and 1 layer each */
++        vglCmMoveTex(big, 0);
++        for (int m = 0; m < 4; m++) {
++            int layers = (m & 2) ? 1 : 4;
++            if (m & 1) glEnable(GL_BLEND); else glDisable(GL_BLEND);
++            glFinish();
++            unsigned long long t0 = sceKernelGetProcessTimeWide();
++            for (int r = 0; r < REPS; r++) {
++                glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
++                glViewport(0, 0, 960, 544);
++                glBindTexture(GL_TEXTURE_2D, big);
++                for (int k = 0; k < layers; k++) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++                glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
++            }
++            glFinish();
++            unsigned long long t1 = sceKernelGetProcessTimeWide();
++            cm_vgl_log("GPUBENCH blend %s, %d layer(s): %.3f ms per pass\n", (m & 1) ? "ON" : "off", layers, (double)(t1 - t0) / 1000.0 / REPS);
++        }
++        glDisable(GL_BLEND);
++        glDeleteTextures(1, &big);
++    }
++    glDisableClientState(GL_VERTEX_ARRAY); glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    glDisable(GL_TEXTURE_2D);
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glDeleteFramebuffers(2, fbo); glDeleteTextures(3, tex);
++}
++
++/* CM-VITA: presented-frame counter and last present time (sceKernelGetProcessTimeWide us), read by the port host */
++volatile unsigned int CM_vgl_swaps = 0;
++volatile int CM_vgl_precision = -1;
++volatile int CM_vgl_linear_dxt = -1;
++volatile int CM_vgl_ready = 0; /* set once vitaGL owns its pools; vglMemFree() is unsafe before that */
++/* pool sizes actually given to vitaGL (bytes) and the init result, for the port's log */
++volatile unsigned int CM_vgl_pool_ram = 0, CM_vgl_pool_cdram = 0, CM_vgl_pool_phycont = 0;
++volatile int CM_vgl_init_result = -1;
++volatile unsigned int CM_vgl_param_buffer = 0;
++volatile unsigned long long CM_vgl_last_swap_us = 0;
++/* total time the game thread spent blocked inside vglSwapBuffers (GPU/display back-pressure) */
++volatile unsigned long long CM_vgl_swap_wait_us = 0;
++static int vgl_swap_interval = 1;
++
++static int VGL_HintInt(const char *name, int def)
++{
++    const char *v = SDL_GetHint(name);
++    return (v && *v) ? SDL_atoi(v) : def;
++}
++
++bool VITA_GLES_LoadLibrary(SDL_VideoDevice *_this, const char *path)
++{
++    (void)path;
++    _this->gl_config.driver_loaded = 1;
++    return true;
++}
++
++/* Fallbacks for GL 2.1 entry points FNA3D's desktop path requires but vitaGL (GXM) cannot provide.
++ * Each logs once through SDL_Log so the port can see whether a game ever reaches it. */
++#define VGL_ONCE(msg) do { static int once_; if (!once_) { once_ = 1; SDL_Log("CM-VITA GL fallback: %s", msg); } } while (0)
++static void CM_glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
++{
++    (void)r; (void)g; (void)b; (void)a;
++    VGL_ONCE("glBlendColor ignored (GXM has no blend constant)");
++}
++static void CM_glDrawBuffers(GLsizei n, const GLenum *bufs)
++{
++    (void)bufs;
++    if (n > 1) {
++        VGL_ONCE("glDrawBuffers with more than one target ignored (GXM has no MRT)");
++    }
++}
++static void CM_glCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLsizei size, const void *data)
++{
++    if (x == 0 && y == 0) {
++        glCompressedTexImage2D(target, level, format, w, h, 0, size, data);
++    } else {
++        VGL_ONCE("glCompressedTexSubImage2D with an offset ignored");
++    }
++}
++static void CM_glTexImage3D(GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLsizei d, GLint b, GLenum fmt, GLenum ty, const void *p)
++{
++    (void)t; (void)l; (void)f; (void)w; (void)h; (void)d; (void)b; (void)fmt; (void)ty; (void)p;
++    VGL_ONCE("glTexImage3D ignored (no 3D textures on GXM)");
++}
++static void CM_glTexSubImage3D(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum fmt, GLenum ty, const void *p)
++{
++    (void)t; (void)l; (void)x; (void)y; (void)z; (void)w; (void)h; (void)d; (void)fmt; (void)ty; (void)p;
++    VGL_ONCE("glTexSubImage3D ignored (no 3D textures on GXM)");
++}
++static void CM_glGetTexImage(GLenum t, GLint l, GLenum fmt, GLenum ty, void *p)
++{
++    (void)t; (void)l; (void)fmt; (void)ty; (void)p;
++    VGL_ONCE("glGetTexImage unsupported (texture readback)");
++}
++
++SDL_FunctionPointer VITA_GLES_GetProcAddress(SDL_VideoDevice *_this, const char *proc)
++{
++    (void)_this;
++    void *p = vglGetProcAddress(proc);
++    if (p) {
++        return (SDL_FunctionPointer)p;
++    }
++    static const struct { const char *name; SDL_FunctionPointer fn; } fallbacks[] = {
++        { "glBlendColor", (SDL_FunctionPointer)CM_glBlendColor },
++        { "glDrawBuffers", (SDL_FunctionPointer)CM_glDrawBuffers },
++        { "glCompressedTexSubImage2D", (SDL_FunctionPointer)CM_glCompressedTexSubImage2D },
++        { "glTexImage3D", (SDL_FunctionPointer)CM_glTexImage3D },
++        { "glTexSubImage3D", (SDL_FunctionPointer)CM_glTexSubImage3D },
++        { "glGetTexImage", (SDL_FunctionPointer)CM_glGetTexImage },
++    };
++    for (size_t i = 0; i < SDL_arraysize(fallbacks); ++i) {
++        if (SDL_strcmp(proc, fallbacks[i].name) == 0) {
++            return fallbacks[i].fn;
++        }
++    }
++    return NULL;
++}
++
++void VITA_GLES_UnloadLibrary(SDL_VideoDevice *_this)
++{
++    (void)_this;
++}
++
++SDL_GLContext VITA_GLES_CreateContext(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    (void)_this;
++    if (!vgl_initialized) {
++        int ram = VGL_HintInt("SDL_VITA_VGL_RAM_POOL_MB", 48) * 1024 * 1024;
++        int cdram = VGL_HintInt("SDL_VITA_VGL_CDRAM_POOL_MB", 96) * 1024 * 1024;
++        int phycont = VGL_HintInt("SDL_VITA_VGL_PHYCONT_POOL_MB", 16) * 1024 * 1024;
++        /* never ask for more than is free (keeping a reserve for stacks, the display and late allocations):
++         * vglInitWithCustomSizes fails as a whole if one memblock cannot be allocated */
++        SceKernelFreeMemorySizeInfo fm;
++        fm.size = sizeof(fm);
++        if (sceKernelGetFreeMemorySize(&fm) == 0) {
++            /* sceGxm allocates the parameter buffer itself during vglInit, before the pools: keep room for it */
++            const int keep_user = (VGL_HintInt("SDL_VITA_VGL_KEEP_USER_MB", 16) + VGL_HintInt("SDL_VITA_VGL_PARAM_BUFFER_MB", 16)) * 1024 * 1024;
++            const int keep_cdram = 6 * 1024 * 1024; /* framebuffers + depth buffer */
++            const int keep_phy = 2 * 1024 * 1024;
++            if (ram > fm.size_user - keep_user) ram = fm.size_user - keep_user;
++            if (cdram > fm.size_cdram - keep_cdram) cdram = fm.size_cdram - keep_cdram;
++            if (phycont > fm.size_phycont - keep_phy) phycont = fm.size_phycont - keep_phy;
++            ram &= ~0xFFFFF; cdram &= ~0xFFFFF; phycont &= ~0xFFFFF;
++            if (ram < 0) ram = 0;
++            if (cdram < 0) cdram = 0;
++            if (phycont < 0) phycont = 0;
++        }
++        CM_vgl_pool_ram = ram; CM_vgl_pool_cdram = cdram; CM_vgl_pool_phycont = phycont;
++        const int legacy = VGL_HintInt("SDL_VITA_VGL_LEGACY_POOL_KB", 0) * 1024;
++        int w = window->w > 0 ? window->w : 960;
++        int h = window->h > 0 ? window->h : 544;
++        /* SGX parameter buffer: when a frame's binned geometry overflows it, whole macrotile regions drop out
++         * (black bands). Default is the GXM default (16 MiB); SDL_VITA_VGL_PARAM_BUFFER_MB raises it. */
++        const int pb_mb = VGL_HintInt("SDL_VITA_VGL_PARAM_BUFFER_MB", 16);
++        vglSetParamBufferSize((uint32_t)pb_mb * 1024 * 1024);
++        CM_vgl_param_buffer = (unsigned int)pb_mb * 1024 * 1024;
++        /* vglInitWithCustomSizes returns whether it fell back to a smaller resolution, not success/failure */
++        GLboolean fell_back = vglInitWithCustomSizes(legacy, w, h, ram, cdram, phycont, 0, SCE_GXM_MULTISAMPLE_NONE);
++        CM_vgl_init_result = 1;
++        if (fell_back) {
++            SDL_Log("CM-VITA: vitaGL fell back to the maximum framebuffer resolution");
++        }
++        vglWaitVblankStart(vgl_swap_interval != 0);
++        vgl_initialized = true;
++        CM_vgl_ready = 1;
++        {
++            /* CM_SHADER_PRECISION: "high" = fp32 everywhere, "frag-half" (default) = fp16 fragment
++             * shaders with fp32 vertex shaders (sprite positions keep sub-pixel accuracy), "all-half" */
++            const char *p = SDL_getenv("CM_SHADER_PRECISION");
++            /* default highp: fp16 fragments measured no faster on the title screen (passes are not ALU-bound) */
++            CM_vgl_precision = (p && !SDL_strcmp(p, "frag-half")) ? 2 : (p && !SDL_strcmp(p, "all-half")) ? 1 : 0;
++            vglUseLowPrecision((GLboolean)CM_vgl_precision);
++        }
++        {
++            /* CM_LINEAR_DXT=1: experimental linear DXT storage. Off: verified on hardware to sample as
++             * garbage (the GPU's linear block layout differs from the one assumed), kept for later work */
++            const char *l = SDL_getenv("CM_LINEAR_DXT");
++            CM_vgl_linear_dxt = (l && l[0] == '1');
++            vglUseLinearDXT((GLboolean)CM_vgl_linear_dxt);
++            const char *r = SDL_getenv("CM_LINEAR_DXT_MIN_RATIO");
++            if (r) vglSetLinearDXTMinRatio((uint32_t)SDL_atoi(r));
++        }
++        {
++            /* CM_TILED_RT=1: 32-bit render-target textures use a tiled layout (faster to sample) */
++            extern int cm_vgl_tiled_rt;
++            const char *t = SDL_getenv("CM_TILED_RT");
++            cm_vgl_tiled_rt = (t && t[0] == '1');
++            if (cm_vgl_tiled_rt) SDL_Log("CM-VITA: tiled render targets on");
++        }
++        {
++            extern int cm_vgl_tiled_tex;
++            const char *tt = SDL_getenv("CM_TILED_TEX");
++            cm_vgl_tiled_tex = (tt && tt[0] == '1');
++            extern int cm_gpu_null;
++            const char *g = SDL_getenv("CM_GPU_NULL");
++            cm_gpu_null = (g && g[0] == '1');
++            { extern int cm_scene_stats_on; const char *ss = SDL_getenv("CM_SCENE_STATS"); cm_scene_stats_on = ss && ss[0] == '1'; }
++            const char *b = SDL_getenv("CM_GPU_BENCH");
++            if (b && b[0] == '1') CM_GpuBench();
++        }
++    }
++    /* vitaGL has one implicit context; hand SDL a non-NULL token */
++    return (SDL_GLContext)(uintptr_t)1;
++}
++
++bool VITA_GLES_MakeCurrent(SDL_VideoDevice *_this, SDL_Window *window, SDL_GLContext context)
++{
++    (void)_this; (void)window; (void)context;
++    return true;
++}
++
++bool VITA_GLES_SetSwapInterval(SDL_VideoDevice *_this, int interval)
++{
++    (void)_this;
++    /* -1 (adaptive) is treated as vsync on: the port locks its frame cap */
++    vgl_swap_interval = interval;
++    if (vgl_initialized) {
++        vglWaitVblankStart(interval != 0);
++    }
++    return true;
++}
++
++bool VITA_GLES_GetSwapInterval(SDL_VideoDevice *_this, int *interval)
++{
++    (void)_this;
++    *interval = vgl_swap_interval;
++    return true;
++}
++
++bool VITA_GLES_SwapWindow(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    (void)_this; (void)window;
++    unsigned long long t0 = sceKernelGetProcessTimeWide();
++    vglSwapBuffers(GL_FALSE);
++    CM_vgl_swaps++;
++    CM_vgl_last_swap_us = sceKernelGetProcessTimeWide();
++    CM_vgl_swap_wait_us += CM_vgl_last_swap_us - t0;
++    return true;
++}
++
++bool VITA_GLES_DestroyContext(SDL_VideoDevice *_this, SDL_GLContext context)
++{
++    (void)_this; (void)context;
++    /* vitaGL cannot be torn down and re-inited safely; keep it for the process */
++    return true;
++}
++
++#endif /* SDL_VIDEO_DRIVER_VITA && SDL_VIDEO_VITA_VGL */
+diff --git a/src/video/vita/SDL_vitavideo.c b/src/video/vita/SDL_vitavideo.c
+index 379fe78..1a734a4 100644
+--- a/src/video/vita/SDL_vitavideo.c
++++ b/src/video/vita/SDL_vitavideo.c
+@@ -118,7 +118,7 @@ static SDL_VideoDevice *VITA_Create(void)
+         device->DestroyWindowFramebuffer = VITA_DestroyWindowFramebuffer;
+     */
+ 
+-#if defined(SDL_VIDEO_VITA_PIB) || defined(SDL_VIDEO_VITA_PVR)
++#if defined(SDL_VIDEO_VITA_PIB) || defined(SDL_VIDEO_VITA_PVR) || defined(SDL_VIDEO_VITA_VGL)
+ #ifdef SDL_VIDEO_VITA_PVR_OGL
+     if (SDL_GetHintBoolean(SDL_HINT_VITA_PVR_OPENGL, false)) {
+         device->GL_LoadLibrary = VITA_GL_LoadLibrary;
+@@ -198,9 +198,24 @@ bool VITA_VideoInit(SDL_VideoDevice *_this)
+     // 32 bpp for default
+     mode.format = SDL_PIXELFORMAT_ABGR8888;
+ 
+-    if (SDL_AddBasicVideoDisplay(&mode) == 0) {
++    SDL_DisplayID display_id = SDL_AddBasicVideoDisplay(&mode);
++    if (display_id == 0) {
+         return false;
+     }
++    /* CM-VITA: also list the panel mode as a fullscreen mode, so SDL_GetFullscreenDisplayModes() is not
++     * empty (FNA builds GraphicsAdapter.SupportedDisplayModes from it; games index that list) */
++    SDL_AddFullscreenDisplayMode(SDL_GetVideoDisplay(display_id), &mode);
++    /* CM-VITA: lower render resolutions; FNA renders into a smaller backbuffer and scales it to the
++     * 960x544 panel when presenting (less GPU fill per frame, softer picture) */
++    {
++        static const int lower[][2] = { { 864, 488 }, { 800, 452 }, { 720, 408 }, { 640, 362 } };
++        for (int i = 0; i < 4; i++) {
++            SDL_DisplayMode m = mode;
++            m.w = lower[i][0];
++            m.h = lower[i][1];
++            SDL_AddFullscreenDisplayMode(SDL_GetVideoDisplay(display_id), &m);
++        }
++    }
+ 
+     VITA_InitTouch();
+     VITA_InitKeyboard();

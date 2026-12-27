@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>CMAddons</AssemblyName>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="CharlieMurder"><HintPath>/mnt/user-data/uploads/Charlie Murder/CharlieMurder.exe</HintPath><Private>false</Private></Reference>
+    <Reference Include="FNA"><HintPath>/root/cmport/managed/fna/FNA.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="FNA.Steamworks"><HintPath>/root/cmport/src/FNA.Steamworks.Offline/bin/Release/net8.0/FNA.Steamworks.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

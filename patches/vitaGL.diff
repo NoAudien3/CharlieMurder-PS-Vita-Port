@@ -1,0 +1,1182 @@
+diff --git a/Makefile b/Makefile
+index 1f01568..1856e23 100644
+--- a/Makefile
++++ b/Makefile
+@@ -284,6 +284,8 @@ endif
+ 
+ CXXFLAGS  = $(CFLAGS) -fexceptions -std=gnu++11 -Wno-write-strings
+ 
++CFLAGS += $(CM_EXTRA)
++
+ all: $(TARGET).a
+ 
+ $(TARGET).a: $(OBJS)
+diff --git a/source/buffers.c b/source/buffers.c
+index a708dbc..304b5a4 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -481,6 +481,7 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 
+ 	gpu_buf->size = size;
+ 	gpu_buf->last_frame = OBJ_NOT_USED;
++	gpu_buf->cm_frame = vgl_framecount;
+ 
+ 	if (data) {
+ 		vgl_fast_memcpy(gpu_buf->ptr, data, size);
+@@ -564,6 +565,44 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 	}
+ }
+ 
++/* CM-VITA: unsynchronized update (FNA3D's SetDataOptions.NoOverwrite: the caller guarantees the bytes written are
++ * not in use by queued draws). glBufferSubData copies the whole buffer to new storage on every call once the buffer
++ * has been drawn from this frame (SpriteBatch: ~60 copies of 192 KiB per frame, all in the circular pool). Here the
++ * data is written in place; only when the storage is circular-pool memory from an earlier frame (that slot is
++ * recycled) is the buffer moved to this frame's pool first, once per frame. */
++void vglBufferSubDataUnsynchronized(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
++	vbo *gpu_buf;
++	switch (target) {
++	case GL_ARRAY_BUFFER:
++		gpu_buf = (vbo *)vertex_array_unit;
++		break;
++	case GL_ELEMENT_ARRAY_BUFFER:
++		gpu_buf = (vbo *)cur_vao->index_array_unit;
++		break;
++	default:
++		glBufferSubData(target, offset, size, data);
++		return;
++	}
++	if (!gpu_buf || !gpu_buf->ptr || size <= 0 || offset < 0 || offset + size > gpu_buf->size) {
++		glBufferSubData(target, offset, size, data);
++		return;
++	}
++#if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
++	if (gpu_buf->scratch && gpu_buf->cm_frame != vgl_framecount) {
++		uint8_t *ptr = vgl_reserve_data_pool(gpu_buf->size);
++		if (!ptr) {
++			glBufferSubData(target, offset, size, data);
++			return;
++		}
++		vgl_memcpy(ptr, gpu_buf->ptr, gpu_buf->size);
++		gpu_buf->ptr = ptr;
++		gpu_buf->cm_frame = vgl_framecount;
++		gpu_buf->last_frame = OBJ_NOT_USED;
++	}
++#endif
++	vgl_memcpy((uint8_t *)gpu_buf->ptr + offset, data, size);
++}
++
+ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
+ 	THREAD_SAFE()
+ 
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 82fa015..c128e0f 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * This file is part of vitaGL
+  * Copyright 2017-2023 Rinnegatamante
+@@ -124,7 +125,7 @@ char vgl_file_cache_path[256];
+ 
+ #define handle_packed_vbo_attrib() \
+ 	if (cur_vao->vertex_attrib_state & (1 << attr_idx)) { \
+-		attributes[i].offset = cur_vao->vertex_attrib_offsets[attr_idx]; \
++		attributes[i].offset = cur_vao->vertex_attrib_offsets[attr_idx] - cur_vao->vertex_attrib_offsets[p->attr_map[0]]; /* CM-VITA: relative */ \
+ 	} else { \
+ 		disable_draw_attrib(i) \
+ 	}	
+@@ -445,25 +446,76 @@ typedef struct {
+ 	SceGxmVertexProgram *vprog;
+ } vertex_layout_cache_entry;
+ 
+-#define VERTEX_LAYOUT_CACHE_ENTRIES 4
++#define VERTEX_LAYOUT_CACHE_ENTRIES 8
+ static uint32_t vertex_program_layout_current_ver = 0;
+ static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
+ static uint8_t vertex_layout_cache_id = 0;
+ 
++/* CM-VITA: packed streams use offsets relative to the first attribute, so every active attribute
++ * must lie inside [offset0, offset0 + stride) and share its stride; otherwise draw unpacked. */
++static inline int cm_packed_ok(program *p, uint32_t stride) {
++	uint32_t o0 = cur_vao->vertex_attrib_offsets[p->attr_map[0]];
++	for (int i = 1; i < p->attr_num; i++) {
++		uint8_t a = p->attr_map[i];
++		if (!(cur_vao->vertex_attrib_state & (1 << a))) continue;
++		uint32_t o = cur_vao->vertex_attrib_offsets[a];
++		if (o < o0 || o >= o0 + stride || cur_vao->vertex_stream_config[a].stride != stride || cur_vao->vertex_attrib_vbo[a] != cur_vao->vertex_attrib_vbo[p->attr_map[0]]) return 0;
++	}
++	return 1;
++}
++/* CM-VITA: an entry stays valid when only the base offset of VBO attributes moved, as long as a packed
++ * entry still has the same offsets relative to its first attribute (base goes into the stream pointer). */
++static inline int cm_entry_offsets_ok(vertex_layout_cache_entry *e, program *p) {
++	if (!e->is_packed) return 1;
++	uint32_t o0 = cur_vao->vertex_attrib_offsets[p->attr_map[0]];
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t a = p->attr_map[i];
++		if (!(cur_vao->vertex_attrib_state & (1 << a))) continue;
++		if (cur_vao->vertex_attrib_offsets[a] - o0 != e->attr[i].offset) return 0;
++	}
++	return 1;
++}
++/* CM-VITA: base vertex applied by moving the vertex stream pointers (sceGxm has no base vertex) */
++static inline void cm_apply_base(program *p, void **ptrs, GLboolean packed, uint32_t base) {
++	if (!base) return;
++	if (packed) {
++		ptrs[0] = (uint8_t *)ptrs[0] + base * cur_vao->vertex_stream_config[p->attr_map[0]].stride;
++		return;
++	}
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t a = p->attr_map[i];
++		if (cur_vao->vertex_attrib_state & (1 << a))
++			ptrs[i] = (uint8_t *)ptrs[i] + base * cur_vao->vertex_stream_config[a].stride;
++	}
++}
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup(program *p, uint8_t type, uint8_t variant) {
+ 	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+ 		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant) {
++		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant && cm_entry_offsets_ok(entry, p)) {
+ 			return entry;
+ 		}
+ 	}
+ 	return NULL;
+ }
+ 
++/* CM-VITA: draw-path timing (logged every 3000 draws) and a runtime switch for the layout cache */
++uint32_t cm_dt[8]; static uint32_t cm_dn, cm_hit, cm_miss;
++static int cm_lc = -1;
++static int cm_tm = -1;
++static inline uint32_t cm_now(void) { if (cm_tm < 0) { const char *e = getenv("CM_VGL_DRAWTIME"); cm_tm = e && e[0] == '1'; } return cm_tm ? sceKernelGetProcessTimeLow() : 0; }
++static void cm_draw_report(void) {
++	if (cm_tm <= 0 || ++cm_dn < 3000) return;
++	vgl_log("CMDRAW per draw (us): frag %.1f, textures %.1f, top-index scan %.1f, vertex program %.1f, uniforms %.1f, streams+rest %.1f, setup total %.1f, whole glDraw call %.1f | layout cache %u hits %u misses\n",
++		cm_dt[0] / 3000.0f, cm_dt[1] / 3000.0f, cm_dt[2] / 3000.0f, cm_dt[3] / 3000.0f, cm_dt[4] / 3000.0f, cm_dt[5] / 3000.0f, cm_dt[6] / 3000.0f, cm_dt[7] / 3000.0f, cm_hit, cm_miss);
++	for (int i = 0; i < 8; i++) cm_dt[i] = 0;
++	cm_dn = 0; cm_hit = 0; cm_miss = 0;
++}
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup_simple(program *p, uint8_t type) {
++	if (cm_lc < 0) { const char *e = getenv("CM_VGL_LAYOUT_CACHE"); cm_lc = !(e && e[0] == '0'); }
++	if (!cm_lc) return NULL;
+ 	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+ 		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version) {
++		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && cm_entry_offsets_ok(entry, p)) {
+ 			return entry;
+ 		}
+ 	}
+@@ -495,7 +547,7 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ 	if (is_packed) {
+ 		uint32_t stride = cur_vao->vertex_stream_config[first_attr_idx].stride;
+ 		if (target_vbo) {
+-			ptrs[0] = (uint8_t *)target_vbo->ptr + first * stride;
++			ptrs[0] = (uint8_t *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride; /* CM-VITA */
+ 			target_vbo->last_frame = vgl_framecount;
+ 		} else {
+ 			uint32_t size = packed_count * stride;
+@@ -1061,7 +1113,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 			}
+ 		}
+ #ifndef STRICT_DRAW_COMPLIANCE
+-		if (is_packed && (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]]))) {
++		if (is_packed && ((!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]])) || !cm_packed_ok(p, streams[0].stride))) {
+ 			is_packed = GL_FALSE;
+ 		}
+ 	}
+@@ -1085,7 +1137,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr + lowest * streams[0].stride;
++			ptrs[0] = (void *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride; /* CM-VITA */
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -1328,7 +1380,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 			}
+ 		}
+ #ifndef STRICT_DRAW_COMPLIANCE
+-		if (is_packed && (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]]))) {
++		if (is_packed && ((!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]])) || !cm_packed_ok(p, streams[0].stride))) {
+ 			is_packed = GL_FALSE;
+ 		}
+ 	}
+@@ -1359,7 +1411,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr + first * streams[0].stride;
++			ptrs[0] = (void *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride; /* CM-VITA */
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -1455,9 +1507,11 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+ 	program *p = &progs[cur_program - 1];
++	uint32_t cm_t0 = cm_now(), cm_t1, cm_t;
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
+ 	setup_frag_program();
++	cm_t1 = cm_now(); cm_dt[0] += cm_t1 - cm_t0; cm_t = cm_t1;
+ 
+ 	// Uploading fragment textures on relative texture units
+ 	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
+@@ -1537,6 +1591,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 	}
+ 
++	cm_t1 = cm_now(); cm_dt[1] += cm_t1 - cm_t; cm_t = cm_t1;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vertex_layout_cache_entry *layout_entry = vertex_layout_lookup_simple(p, VERTEX_LAYOUT_ELEMENTS);
+ 	if (layout_entry) {
+@@ -1567,10 +1622,15 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 			vgl_vcache_stats.layout_hits++;
+ #endif
+ 			void *ptrs[VERTEX_ATTRIBS_NUM];
++			cm_t1 = cm_now(); cm_dt[2] += cm_t1 - cm_t; cm_t = cm_t1;
+ 			vertex_layout_setup_ptrs(p, layout_entry->is_packed, 0, top_idx, top_idx, ptrs);
++			cm_apply_base(p, ptrs, layout_entry->is_packed, base_idx);
+ 			p->vprog = layout_entry->vprog;
+ 			sceGxmSetVertexProgram(gxm_context, p->vprog);
++			cm_t1 = cm_now(); cm_dt[3] += cm_t1 - cm_t; cm_t = cm_t1;
+ 			upload_uniforms();
++			cm_t1 = cm_now(); cm_dt[4] += cm_t1 - cm_t; cm_t = cm_t1;
++			cm_hit++;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+ 				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+@@ -1583,6 +1643,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 					sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+ 				}
+ 			}
++			cm_t1 = cm_now(); cm_dt[5] += cm_t1 - cm_t; cm_dt[6] += cm_t1 - cm_t0; cm_draw_report();
+ #ifdef HAVE_PROFILING
+ 			shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
+ 			shaders_draw_cnt++;
+@@ -1652,11 +1713,12 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 	}
+ #ifndef STRICT_DRAW_COMPLIANCE
+-	if (is_packed && (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]]))) {
++	if (is_packed && ((!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]])) || !cm_packed_ok(p, streams[0].stride))) {
+ 		is_packed = GL_FALSE;
+ 	}
+ #endif
+ 
++	cm_t1 = cm_now(); cm_dt[5] += cm_t1 - cm_t; cm_t = cm_t1; /* attribute setup counts as rest */
+ 	// Detecting highest index value
+ 	if (!is_full_vbo && !top_idx) {
+ 		if ((index_type & 1) == 0) {
+@@ -1702,7 +1764,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr;
++			ptrs[0] = (void *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[p->attr_map[0]]; /* CM-VITA */
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -1755,15 +1817,22 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	}
+ #endif
+ 
++	cm_t1 = cm_now(); cm_dt[2] += cm_t1 - cm_t; cm_t = cm_t1;
+ 	// Uploading new vertex program
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
+ #endif
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
++	cm_t1 = cm_now(); cm_dt[3] += cm_t1 - cm_t; cm_t = cm_t1;
+ 
+ 	// Uploading both fragment and vertex uniforms data
+ 	upload_uniforms();
++	cm_t1 = cm_now(); cm_dt[4] += cm_t1 - cm_t; cm_t = cm_t1;
++	cm_miss++;
++#if !defined(DRAW_SPEEDHACK) && !defined(STRICT_DRAW_COMPLIANCE)
++	cm_apply_base(p, ptrs, is_packed, base_idx);
++#endif
+ 
+ 	// Uploading vertex streams
+ 	for (int i = 0; i < p->attr_num; i++) {
+@@ -1791,6 +1860,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 			}
+ 		}
+ 	}
++	cm_t1 = cm_now(); cm_dt[5] += cm_t1 - cm_t; cm_dt[6] += cm_t1 - cm_t0; cm_draw_report();
+ #ifdef HAVE_PROFILING
+ 	shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
+ 	shaders_draw_cnt++;
+@@ -3451,6 +3521,8 @@ void glGetVertexAttribPointerv(GLuint index, GLenum pname, void **pointer) {
+ 	pointer[0] = (void *)cur_vao->vertex_attrib_offsets[index];
+ }
+ 
++static int cm_strict = -1;
++static inline int getenv_cm_strict(void) { if (cm_strict < 0) { const char *e = getenv("CM_VGL_LAYOUT_STRICT"); cm_strict = e && e[0] == '1'; } return cm_strict; }
+ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
+ 	THREAD_SAFE()
+ 
+@@ -3510,7 +3582,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
+ 	attributes->componentCount = size;
+ 	streams->stride = stride ? stride : bpe * size;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (old_offset != cur_vao->vertex_attrib_offsets[index] || old_vbo != cur_vao->vertex_attrib_vbo[index] || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
++	if ((old_offset != cur_vao->vertex_attrib_offsets[index] && !(old_vbo && old_vbo == cur_vao->vertex_attrib_vbo[index] && !getenv_cm_strict())) || old_vbo != cur_vao->vertex_attrib_vbo[index] || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
+ 		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+ 	}
+ #endif
+@@ -4203,3 +4275,5 @@ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary
+ 	sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, s->prog, &s->id);
+ 	s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(s->prog);
+ }
++/* CM-VITA */
++int cm_dt_on(void) { if (cm_tm < 0) { const char *e = getenv("CM_VGL_DRAWTIME"); cm_tm = e && e[0] == '1'; } return cm_tm; }
+diff --git a/source/draw.c b/source/draw.c
+index 9ba3720..3073faf 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -21,6 +21,9 @@
+  * Implementation for draw call functions
+  */
+ #include "shared.h"
++extern uint32_t cm_dt[8]; /* CM-VITA draw timing (custom_shaders.c) */
++int cm_dt_on(void);
++int cm_diag_skip(void);
+ #include "vitaGL.h"
+ 
+ GLboolean prim_is_non_native = GL_FALSE; // Flag for when a primitive not supported natively by sceGxm is used
+@@ -159,6 +162,7 @@ static inline __attribute__((always_inline)) void convert_16_to_8bit_indices(uin
+ }
+ 
+ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
++	if (cm_diag_skip()) return;
+ 	THREAD_SAFE()
+ 
+ #ifdef HAVE_DLISTS
+@@ -341,6 +345,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei prim
+ }
+ 
+ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_indices) {
++	if (cm_diag_skip()) return;
+ 	THREAD_SAFE()
+ 
+ #ifdef HAVE_DLISTS
+@@ -453,19 +458,21 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLv
+ 	{
+ 		if (type == GL_UNSIGNED_INT) {
+ 			setup_elements_indices(uint32_t);
+-			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U32 + baseVertex, ptr, count);
++			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U32, ptr, count);
+ 		}
+ 		else
+ 		{
+ 			setup_elements_indices(uint16_t);
+-			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16 + baseVertex, ptr, count);
++			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
+ 		}
+ 	}
+ 	restore_polygon_mode(gxm_p);
+ }
+ 
+ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *gl_indices) {
++	if (cm_diag_skip()) return;
+ 	THREAD_SAFE()
++	uint32_t cm_w0 = cm_dt_on() ? sceKernelGetProcessTimeLow() : 0;
+ 
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+@@ -490,6 +497,7 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
+ 		is_draw_legal = _glDrawElements_CustomShadersIMPL(src, count, end + 1, 0, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+ 	} else {
+ 		if (!(ffp_vertex_attrib_state & (1 << 0))) {
++			if (cm_w0) cm_dt[7] += sceKernelGetProcessTimeLow() - cm_w0;
+ 			return;
+ 		}
+ 		_glDrawElements_FixedFunctionIMPL(src, count, end + 1, 0, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+@@ -510,10 +518,13 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
+ 		}
+ 	}
+ 	restore_polygon_mode(gxm_p);
++	if (cm_w0) cm_dt[7] += sceKernelGetProcessTimeLow() - cm_w0;
+ }
+ 
+ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, void *gl_indices, GLint baseVertex) {
++	if (cm_diag_skip()) return;
+ 	THREAD_SAFE()
++	uint32_t cm_w0 = cm_dt_on() ? sceKernelGetProcessTimeLow() : 0;
+ 
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+@@ -536,6 +547,7 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
+ 		is_draw_legal = _glDrawElements_CustomShadersIMPL(src, count, end + baseVertex + 1, baseVertex, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+ 	} else {
+ 		if (!(ffp_vertex_attrib_state & (1 << 0))) {
++			if (cm_w0) cm_dt[7] += sceKernelGetProcessTimeLow() - cm_w0;
+ 			return;
+ 		}
+ 		_glDrawElements_FixedFunctionIMPL(src, count, end + baseVertex + 1, baseVertex, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+@@ -547,15 +559,16 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
+ 	{
+ 		if (type == GL_UNSIGNED_INT) {
+ 			setup_elements_indices(uint32_t)
+-			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U32 + baseVertex, ptr, count);
++			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U32, ptr, count);
+ 		}
+ 		else
+ 		{
+ 			setup_elements_indices(uint16_t)
+-			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16 + baseVertex, ptr, count);
++			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
+ 		}
+ 	}
+ 	restore_polygon_mode(gxm_p);
++	if (cm_w0) cm_dt[7] += sceKernelGetProcessTimeLow() - cm_w0;
+ }
+ 
+ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *gl_indices, GLsizei primcount) {
+diff --git a/source/gxm.c b/source/gxm.c
+index b6d2671..fe95b76 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * This file is part of vitaGL
+  * Copyright 2017, 2018, 2019, 2020 Rinnegatamante
+@@ -236,11 +237,11 @@ render_target *get_free_render_target(int w, int h, SceGxmMultisampleMode sample
+ }
+ 
+ void __mark_rt_as_dirty(render_target *rt) {
+-	rt->ref_count--;
+-	if (!rt->ref_count) {
+-		_mark_rt_as_dirty(rt->rt);
+-		rt->rt = NULL;
+-	}
++	/* CM-VITA: keep unreferenced shared render targets alive for reuse. FNA3D re-attaches one FBO to
++	 * every render target, so the reference count hits 0 on each switch; destroying and re-creating the
++	 * sceGxm render target there cost about 2 ms of CPU per scene. Sizes in use are few and stable. */
++	if (rt->ref_count)
++		rt->ref_count--;
+ }
+ #endif
+ 
+@@ -609,10 +610,126 @@ void start_shader_patcher(void) {
+ #endif
+ }
+ 
++
++/* CM-VITA: per-scene EndScene cost, by position of the scene within the frame (CM_SCENE_STATS=1) */
++int cm_scene_stats_on;
++static uint32_t cm_ss_frame, cm_ss_idx, cm_ss_frames, cm_ss_w[12], cm_ss_h[12];
++static uint64_t cm_ss_us[12], cm_ss_n[12], cm_ss_max[12];
++static framebuffer *cm_ss_fb;
++static void cm_scene_stat_end(uint64_t d) {
++	if (!cm_scene_stats_on)
++		return;
++	if (cm_ss_frame != vgl_framecount) {
++		cm_ss_frame = vgl_framecount;
++		cm_ss_idx = 0;
++		if (++cm_ss_frames == 600) {
++			char line[600];
++			int o = snprintf(line, sizeof(line), "CMSCENES EndScene per scene (us avg/max):");
++			for (int i = 0; i < 12; i++) {
++				if (!cm_ss_n[i])
++					continue;
++				o += snprintf(line + o, sizeof(line) - o, " #%d %ux%u %llu/%llu", i, cm_ss_w[i], cm_ss_h[i],
++					cm_ss_us[i] / cm_ss_n[i], cm_ss_max[i]);
++				cm_ss_us[i] = cm_ss_n[i] = cm_ss_max[i] = 0;
++			}
++			vgl_log("%s\n", line);
++			cm_ss_frames = 0;
++		}
++	}
++	if (cm_ss_idx < 12) {
++		cm_ss_us[cm_ss_idx] += d;
++		cm_ss_n[cm_ss_idx]++;
++		if (d > cm_ss_max[cm_ss_idx])
++			cm_ss_max[cm_ss_idx] = d;
++		cm_ss_w[cm_ss_idx] = cm_ss_fb ? cm_ss_fb->width : 960;
++		cm_ss_h[cm_ss_idx] = cm_ss_fb ? cm_ss_fb->height : 544;
++	}
++	cm_ss_idx++;
++}
++volatile uint64_t CM_vgl_end_us, CM_vgl_begin_us, CM_vgl_reset_us; volatile uint32_t CM_vgl_scenes;
++/* CM-VITA: GPU timeline (CM_GPU_TIMELINE=1). Every scene end makes the GPU write query_fence.value when the scene
++ * finishes; a thread on core 3 polls that word every 100 us and stamps completions. GPU busy time of a scene =
++ * completion - max(submit, previous completion). Reported every 2 s as ms per frame and by scene position. */
++#define CM_GT_N 256
++static volatile uint64_t cm_gt_submit[CM_GT_N], cm_gt_done[CM_GT_N];
++static volatile uint8_t cm_gt_pos[CM_GT_N];
++static volatile uint16_t cm_gt_w[CM_GT_N], cm_gt_h[CM_GT_N];
++static uint16_t cm_gt_posw[8], cm_gt_posh[8];
++static uint8_t cm_gt_curpos;
++static int cm_gt_on = -1;
++extern uint32_t vgl_framecount;
++static int cm_gt_thread(SceSize args, void *argp) {
++	uint32_t seen = *query_fence.address, prev_done_v = seen;
++	uint64_t prev_done = sceKernelGetProcessTimeWide(), t0 = prev_done, busy = 0, idle_gap = 0;
++	uint64_t pos_busy[8] = {0};
++	uint32_t f0 = vgl_framecount, nscenes = 0;
++	for (;;) {
++		sceKernelDelayThread(100);
++		uint32_t cur = *query_fence.address;
++		uint64_t now = sceKernelGetProcessTimeWide();
++		while (seen != cur) {
++			seen++;
++			uint64_t sub = cm_gt_submit[seen & (CM_GT_N - 1)];
++			uint64_t start = sub > prev_done ? sub : prev_done;
++			if (sub > prev_done) idle_gap += sub - prev_done;
++			uint64_t b = now > start ? now - start : 0;
++			busy += b;
++			pos_busy[cm_gt_pos[seen & (CM_GT_N - 1)] & 7] += b;
++			cm_gt_posw[cm_gt_pos[seen & (CM_GT_N - 1)] & 7] = cm_gt_w[seen & (CM_GT_N - 1)];
++			cm_gt_posh[cm_gt_pos[seen & (CM_GT_N - 1)] & 7] = cm_gt_h[seen & (CM_GT_N - 1)];
++			cm_gt_done[seen & (CM_GT_N - 1)] = now;
++			prev_done = now;
++			nscenes++;
++		}
++		if (now - t0 >= 2000000) {
++			uint32_t frames = vgl_framecount - f0;
++			if (frames) {
++				char line[400];
++				int o = snprintf(line, sizeof(line), "GPUTIME per frame: busy %.2f ms over %.1f scenes, idle gaps %.2f ms; by scene position (ms):",
++					busy / 1000.0 / frames, (float) nscenes / frames, idle_gap / 1000.0 / frames);
++				for (int i = 0; i < 8 && o < (int) sizeof(line) - 12; i++)
++					if (pos_busy[i]) o += snprintf(line + o, sizeof(line) - o, " #%d %ux%u %.2f", i, cm_gt_posw[i], cm_gt_posh[i], pos_busy[i] / 1000.0 / frames);
++				vgl_log("%s\n", line);
++			}
++			t0 = now; busy = idle_gap = 0; nscenes = 0; f0 = vgl_framecount;
++			for (int i = 0; i < 8; i++) pos_busy[i] = 0;
++		}
++	}
++	return 0;
++}
++static inline void cm_gt_submit_mark(void) {
++	if (cm_gt_on < 0) {
++		const char *e = getenv("CM_GPU_TIMELINE");
++		cm_gt_on = e && e[0] == '1';
++		if (cm_gt_on) {
++			SceUID t = sceKernelCreateThread("cm-gputime", cm_gt_thread, 0x10000100 - 4, 0x4000, 0, 0x80000 /* core 3 */, NULL);
++			if (t >= 0) sceKernelStartThread(t, 0, NULL); else cm_gt_on = 0;
++		}
++	}
++	if (cm_gt_on) {
++		cm_gt_submit[query_fence.value & (CM_GT_N - 1)] = sceKernelGetProcessTimeWide();
++		cm_gt_pos[query_fence.value & (CM_GT_N - 1)] = cm_gt_curpos++;
++		cm_gt_w[query_fence.value & (CM_GT_N - 1)] = cm_ss_fb ? cm_ss_fb->width : DISPLAY_WIDTH;
++		cm_gt_h[query_fence.value & (CM_GT_N - 1)] = cm_ss_fb ? cm_ss_fb->height : 0; /* 0 = display */
++	}
++}
++void cm_gt_frame_start(void) { cm_gt_curpos = 0; }
++/* CM-VITA diagnostics: CM_DIAG_SKIP_SCENE=n drops every draw in scene position n of the frame */
++int cm_diag_skip(void) {
++	static int pos = -2;
++	if (pos == -2) { const char *e = getenv("CM_DIAG_SKIP_SCENE"); pos = e ? atoi(e) : -1; }
++	return pos >= 0 && cm_gt_curpos == pos;
++}
+ static inline __attribute__((always_inline)) void scene_end(void) {
+ 	// Ends current gxm scene
+ 	query_fence.value++;
++	cm_gt_submit_mark();
++	if (cm_gt_on <= 0) cm_gt_curpos++;
++	uint64_t cm_t = sceKernelGetProcessTimeWide();
+ 	sceGxmEndScene(gxm_context, NULL, &query_fence);
++	uint64_t cm_d = sceKernelGetProcessTimeWide() - cm_t;
++	CM_vgl_end_us += cm_d;
++	cm_scene_stat_end(cm_d);
+ 	if (system_app_mode && vsync_interval) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ 	}
+@@ -622,9 +739,12 @@ void scene_reset(void) {
+ 	scene_not_flushed = GL_TRUE;
+ 	
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
++		uint64_t cm_rt = sceKernelGetProcessTimeWide(), cm_bt0 = 0;
++		CM_vgl_scenes++;
+ 		dirty_framebuffer = GL_FALSE;
+ 		dirty_query = GL_FALSE;
+ 		needs_scene_reset = GL_FALSE;
++		cm_ss_fb = in_use_framebuffer;
+ 		in_use_framebuffer = active_write_fb;
+ 		is_fbo_float = in_use_framebuffer ? in_use_framebuffer->is_float : GL_FALSE;
+ 
+@@ -665,6 +785,7 @@ void scene_reset(void) {
+ 				shared_fb_info.vsync = vsync_interval;
+ 				gxm_back_buffer_index = (shared_fb_info.index + 1) % 2;
+ 			}
++			cm_bt0 = sceKernelGetProcessTimeWide();
+ 			int r = sceGxmBeginScene(gxm_context, 0, gxm_render_target,
+ 				NULL, NULL,
+ 				gxm_sync_objects[gxm_back_buffer_index],
+@@ -729,6 +850,7 @@ void scene_reset(void) {
+ #ifdef RECYCLE_RENDERTARGETS
+ 			fbo_rt->last_frame = vgl_framecount;
+ #endif
++			cm_bt0 = sceKernelGetProcessTimeWide();
+ 			int r = sceGxmBeginScene(gxm_context, 0, fbo_rt->rt, NULL, NULL, NULL, &active_write_fb->colorbuffer, &active_write_fb->depthbuffer);
+ #else
+ 			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target, NULL, NULL, NULL, &active_write_fb->colorbuffer, &active_write_fb->depthbuffer);
+@@ -740,6 +862,12 @@ void scene_reset(void) {
+ #endif
+ 		}
+ 
++		{
++			uint64_t cm_now = sceKernelGetProcessTimeWide();
++			if (cm_bt0) CM_vgl_begin_us += cm_now - cm_bt0;
++			CM_vgl_reset_us += cm_now - cm_rt;
++		}
++		if (cm_gpu_null) cm_region_clip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, 31, 31);
+ 		// Setting back current viewport if enabled cause sceGxm will reset it at sceGxmEndScene call
+ 		if (old_framebuffer != in_use_framebuffer) {
+ 			dirty_scissor_state = GL_TRUE;
+@@ -858,6 +986,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #endif
+ 
+ 	vgl_framecount++;
++	cm_gt_frame_start();
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ #ifdef HAVE_DEBUG_INTERFACE
+ 	vgl_circular_pool_frame_peak = (uint32_t)circular_data_pool_ptr[vgl_circular_idx] - (uint32_t)circular_data_pool[vgl_circular_idx];
+@@ -882,7 +1011,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	needs_end_scene = GL_FALSE;
+ 
+ 	if (!needs_scene_reset) {
+-		scene_end();
++		cm_ss_fb = in_use_framebuffer; scene_end();
+ 	}
+ 
+ 	if (vgl_has_cdlg_support && has_commondialog) {
+@@ -1054,7 +1183,7 @@ void glFinish(void) {
+ 
+ 	// Waiting for GPU to finish drawing jobs
+ 	if (needs_end_scene) {
+-		scene_end();
++		cm_ss_fb = in_use_framebuffer; scene_end();
+ 		needs_end_scene = GL_FALSE;
+ 		needs_scene_reset = GL_TRUE;
+ 	}
+@@ -1106,3 +1235,27 @@ void vglSetupRenderTargetScenesNum(uint8_t size_main, uint8_t size_fbos) {
+ 	gxm_display_rt_size = size_main;
+ 	gxm_fbo_rt_size = size_fbos;
+ }
++int cm_vgl_tiled_rt; /* CM-VITA: tiled render-target textures (set from SDL via CM_TILED_RT=1) */
++
++int cm_gpu_null;
++#undef sceGxmSetRegionClip
++void cm_region_clip(SceGxmContext *c, SceGxmRegionClipMode m, unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1) {
++	if (cm_gpu_null) sceGxmSetRegionClip(c, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, 31, 31);
++	else sceGxmSetRegionClip(c, m, x0, y0, x1, y1);
++}
++/* CM-VITA: switch fragment work off (one 32x32 tile) or back on for the following draws; see FNA3D CMNC */
++void vglCmNull(int on) {
++	if (on == cm_gpu_null)
++		return;
++	cm_gpu_null = on;
++	if (on) {
++		sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, 31, 31);
++	} else {
++		int w = in_use_framebuffer ? in_use_framebuffer->width : DISPLAY_WIDTH;
++		int h = in_use_framebuffer ? in_use_framebuffer->height : DISPLAY_HEIGHT;
++		if (scissor_test_state)
++			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, region.y, region.x + region.w - 1, region.y + region.h - 1);
++		else
++			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, w - 1, h - 1);
++	}
++}
+diff --git a/source/shared.h b/source/shared.h
+index 0f6a3d2..6b9a33c 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -207,6 +207,7 @@ typedef struct texture {
+ #endif
+ 	uint8_t status;
+ 	uint8_t mip_count;
++	uint8_t cm_tiled; /* CM-VITA: render-target texture converted to a tiled layout */
+ 	uint8_t ref_counter;
+ 	uint8_t faces_counter;
+ 	GLboolean use_mips;
+@@ -685,6 +686,7 @@ typedef struct {
+ 	GLboolean scratch;
+ #endif
+ 	GLboolean mapped;
++	uint32_t cm_frame; /* CM-VITA: frame whose storage ptr belongs to (scratch memory is reused 3 frames later) */
+ } vbo;
+ 
+ // VAO struct
+@@ -1412,7 +1414,41 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 		// Checking if the framebuffer requires extended register size
+ 		fb->is_float = tex->format == SCE_GXM_TEXTURE_FORMAT_F16F16F16F16_ABGR;
+ 
++		// CM-VITA: optionally move 32-bit render-target textures to a tiled layout, which the GPU
++		// samples much faster than linear memory (post-processing passes read these textures).
++		{
++			extern int cm_vgl_tiled_rt;
++			static int cm_tlog = 0;
++			if (cm_vgl_tiled_rt && !tex->cm_tiled && cm_tlog < 16) {
++				cm_tlog++;
++				vgl_log("CMTILE try %dx%d fmt=%08X mips=%d data=%p memtype=%d (vram free %u KiB)\n", fb->width, fb->height, (unsigned)fmt, tex->mip_count, tex->data,
++					(int)vgl_mem_get_type_by_addr(tex->data), (unsigned)(vgl_mem_get_free_space(VGL_MEM_VRAM) >> 10));
++			}
++			if (cm_vgl_tiled_rt && !tex->cm_tiled && !fb->is_float && tex->mip_count <= 1 && tex->data &&
++				(fmt & 0x9F000000) == (SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 & 0x9F000000)) {
++				uint32_t aw = VGL_ALIGN(fb->width, 32), ah = VGL_ALIGN(fb->height, 32);
++				void *nd = gpu_alloc_mapped_aligned_for_gpu(4096, aw * ah * 4);
++				if (nd) {
++					vgl_memset(nd, 0, aw * ah * 4);
++					vgl_free(tex->data);
++					tex->data = nd;
++					sceGxmTextureInitTiled(&tex->gxm_tex, nd, fmt, fb->width, fb->height, 1);
++					sceGxmTextureSetData(&tex->gxm_tex, nd);
++					fb->data = nd;
++					tex->cm_tiled = 1;
++					vgl_log("CMTILE ok %dx%d -> %p memtype=%d\n", fb->width, fb->height, nd, (int)vgl_mem_get_type_by_addr(nd));
++				}
++			}
++		}
++
+ 		// Allocating colorbuffer
++		if (tex->cm_tiled) {
++			fb->data = tex->data;
++			fb->stride = VGL_ALIGN(fb->width, 32) * 4;
++			sceGxmColorSurfaceInit(&fb->colorbuffer, get_color_from_texture(fmt), SCE_GXM_COLOR_SURFACE_TILED,
++				SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
++				fb->width, fb->height, VGL_ALIGN(fb->width, 32), fb->data);
++		} else
+ 		sceGxmColorSurfaceInit(&fb->colorbuffer, get_color_from_texture(fmt), SCE_GXM_COLOR_SURFACE_LINEAR,
+ 			VGL_FRAMEBUFFER_MSAA(fb) == SCE_GXM_MULTISAMPLE_NONE ? SCE_GXM_COLOR_SURFACE_SCALE_NONE : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
+ 			fb->is_float ? SCE_GXM_OUTPUT_REGISTER_SIZE_64BIT : SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+@@ -1427,4 +1463,10 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+ 	}
+ }
++
++/* CM-VITA: CM_GPU_NULL=1 diagnostic: clip all rasterisation to one 32x32 tile, so the GPU does almost no
++ * fragment work while the CPU does exactly the same work. If the frame time drops, the GPU was the bound. */
++extern int cm_gpu_null;
++void cm_region_clip(SceGxmContext *c, SceGxmRegionClipMode m, unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1);
++#define sceGxmSetRegionClip(c, m, a, b, x, y) cm_region_clip(c, m, a, b, x, y)
+ #endif
+diff --git a/source/textures.c b/source/textures.c
+index 37e36b1..d12083a 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -975,10 +975,94 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
+ 	}
+ }
+ 
++/* CM-VITA: CM_TILED_TEX=1 stores 32-bit RGBA textures in the GPU's tiled layout (32x32 tiles) after their first
++ * full upload, for texture-cache-friendlier sampling. Later sub-image uploads are written with tiled addressing. */
++int cm_vgl_tiled_tex;
++uint32_t cm_tiled_tex_count, cm_tiled_tex_kib;
++static inline uint32_t cm_tile_off(uint32_t x, uint32_t y, uint32_t aw) {
++	return (((y >> 5) * (aw >> 5) + (x >> 5)) << 10) + ((y & 31) << 5) + (x & 31);
++}
++static void cm_tiled_write(texture *tex, GLint xo, GLint yo, GLsizei w, GLsizei h, const uint8_t *src, uint32_t src_stride) {
++	uint32_t tw, th;
++	vglGetTexSizes(&tex->gxm_tex, &tw, &th);
++	uint32_t aw = VGL_ALIGN(tw, 32), ah = VGL_ALIGN(th, 32);
++	if (tex->last_frame != OBJ_NOT_USED && (vgl_framecount - tex->last_frame <= FRAME_PURGE_FREQ)) {
++		void *nd = gpu_alloc_mapped_aligned_for_gpu(4096, aw * ah * 4);
++		vgl_fast_memcpy(nd, tex->data, aw * ah * 4);
++		gpu_free_texture_data(tex);
++		tex->cm_tiled = 1;
++		sceGxmTextureSetData(&tex->gxm_tex, nd);
++		tex->data = nd;
++		tex->last_frame = OBJ_NOT_USED;
++	}
++	uint32_t *dst = (uint32_t *)tex->data;
++	for (int y = 0; y < h; y++) {
++		const uint32_t *row = (const uint32_t *)(src + y * src_stride);
++		int x = 0;
++		while (x < w) {
++			uint32_t gx = xo + x, gy = yo + y;
++			int run = 32 - (gx & 31);
++			if (run > w - x) run = w - x;
++			vgl_fast_memcpy(dst + cm_tile_off(gx, gy, aw), row + x, run * 4);
++			x += run;
++		}
++	}
++}
++static void cm_maybe_tile(texture *tex) {
++	SceGxmTextureFormat f = vglGetTexFormat(&tex->gxm_tex);
++	{
++		static int rej;
++		uint32_t tw0, th0;
++		vglGetTexSizes(&tex->gxm_tex, &tw0, &th0);
++		if (cm_vgl_tiled_tex && rej < 40 && (tex->cm_tiled || tex->mip_count > 1 || tex->use_mips || !tex->data)) {
++			rej++;
++			vgl_log("CMTILE tex skip %ux%u fmt=%08X tiled=%d mips=%d use_mips=%d data=%p\n", tw0, th0, (unsigned)f, tex->cm_tiled, tex->mip_count, tex->use_mips, tex->data);
++		}
++	}
++	if (!cm_vgl_tiled_tex || tex->cm_tiled || tex->mip_count > 1 || !tex->data)
++		return;
++	if ((f & 0x9F000000U) != SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8)
++		return;
++	uint32_t tw, th;
++	vglGetTexSizes(&tex->gxm_tex, &tw, &th);
++	if (tw < 32 || th < 32)
++		return;
++	uint32_t aw = VGL_ALIGN(tw, 32), ah = VGL_ALIGN(th, 32);
++	uint8_t *nd = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu(4096, aw * ah * 4);
++	if (!nd)
++		return;
++	vgl_memset(nd, 0, aw * ah * 4);
++	const uint8_t *src = (const uint8_t *)tex->data;
++	uint32_t stride = VGL_ALIGN(tw, 8) * 4;
++	for (uint32_t y = 0; y < th; y++) {
++		for (uint32_t x = 0; x < tw; x += 32) {
++			uint32_t run = tw - x < 32 ? tw - x : 32;
++			vgl_fast_memcpy(nd + cm_tile_off(x, y, aw) * 4, src + y * stride + x * 4, run * 4);
++		}
++	}
++	gpu_free_texture_data(tex);
++	tex->data = nd;
++	sceGxmTextureInitTiled(&tex->gxm_tex, nd, f, tw, th, 1); /* filters and address modes are re-applied at bind */
++	tex->cm_tiled = 1;
++	tex->last_frame = OBJ_NOT_USED;
++	cm_tiled_tex_count++;
++	cm_tiled_tex_kib += (aw * ah * 4) >> 10;
++	if ((cm_tiled_tex_count % 50) == 1)
++		vgl_log("CMTILE tex: %u textures tiled so far (%u KiB), latest %ux%u\n", cm_tiled_tex_count, cm_tiled_tex_kib, tw, th);
++}
++
+ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
+ #ifdef HAVE_UNPURE_TEXTURES
+ 	level -= tex->mip_start;
+ #endif
++	if (tex->cm_tiled) {
++		if (target == GL_TEXTURE_2D && level == 0 && format == GL_RGBA && type == GL_UNSIGNED_BYTE && pixels) {
++			cm_tiled_write(tex, xoffset, yoffset, width, height, (const uint8_t *)pixels, (unpack_row_len ? unpack_row_len : width) * 4);
++		} else {
++			vgl_log("CMTILE: unsupported sub-image on tiled texture (fmt %X type %X level %d)\n", format, type, level);
++		}
++		return;
++	}
+ 	SceGxmTextureFormat tex_format = vglGetTexFormat(&tex->gxm_tex);
+ 	uint8_t bpp = tex_format_to_bytespp(tex_format);
+ 	uint32_t orig_w, orig_h;
+@@ -1328,6 +1412,8 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
++	if (target == GL_TEXTURE_2D && level == 0 && xoffset == 0 && yoffset == 0 && width == orig_w && height == orig_h)
++		cm_maybe_tile(tex);
+ }
+ 
+ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum internalFormat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
+@@ -2899,3 +2985,100 @@ SceGxmTexture *vglGetGxmTexture(GLenum target) {
+ 		SET_GL_ERROR_WITH_RET(GL_INVALID_ENUM, NULL)
+ 	}
+ }
++
++/* CM-VITA: for traces: memory type (0 VRAM, 1 RAM, 2 PHYCONT, 3 CDLG, 4 newlib) and size of a texture */
++int vglCmTexInfo(GLuint id, int *w, int *h) {
++	texture *tex = &texture_slots[id];
++	uint32_t tw = 0, th = 0;
++	if (!tex->data) return -1;
++	vglGetTexSizes(&tex->gxm_tex, &tw, &th);
++	*w = tw; *h = th;
++	return (int)vgl_mem_get_type_by_addr(tex->data);
++}
++
++/* CM-VITA: move a texture's storage to another memory type (0 VRAM, 1 RAM). The old block is freed after the
++ * GPU is done with it (deferred, like any texture data). Returns 1 when moved. */
++int vglCmMoveTex(GLuint id, int type) {
++	texture *tex = &texture_slots[id];
++	if (!tex->data || tex->cm_tiled)
++		return 0;
++	if ((int)vgl_mem_get_type_by_addr(tex->data) == type)
++		return 0;
++	size_t size = vgl_malloc_usable_size(tex->data);
++	void *nd = vgl_memalign(4096, size, (vglMemType)type);
++	if (!nd)
++		return 0;
++	vgl_memcpy(nd, tex->data, size);
++	void *old = tex->data;
++	tex->data = nd;
++	sceGxmTextureSetData(&tex->gxm_tex, nd);
++	mark_as_dirty(old);
++	return 1;
++}
++
++/* CM-VITA: texture residency. Sampling a texture from main RAM measured ~1.9x slower on the GPU than from VRAM
++ * (4 blended full-screen layers: 6.0 ms vs 3.2 ms). VRAM fills up with assets loaded earlier (menus, other
++ * levels), so the textures a level draws every frame can end up in RAM. Every few frames this moves textures
++ * drawn in the last frames from RAM to VRAM, and when VRAM is full moves textures not drawn for a while out to
++ * RAM to make room. Copies are capped per call so a level start spreads the work over a few seconds. */
++static uint32_t cm_mig_in, cm_mig_out, cm_mig_in_kib, cm_mig_out_kib, cm_mig_fail;
++static uint32_t cm_mig_last_log;
++#define CM_MIG_HOT 2      /* drawn within the last 2 frames */
++#define CM_MIG_COLD 600   /* not drawn for 10 s */
++static inline int cm_mig_movable(texture *tex) {
++	return tex->status == TEX_VALID && tex->data && !tex->cm_tiled && tex->ref_counter == 0 && tex->palette_data == NULL;
++}
++void vglCmMigrate(uint32_t budget_kib) {
++	uint32_t spent = 0;
++	uint32_t now = vgl_framecount;
++	/* A scan touches all 16384 texture slots (~2 MiB, mostly cache misses: ~1.5 ms), so with nothing to move it
++	 * runs once a second. While textures are being moved (a level just started) it runs every 5 frames with the
++	 * caller's small budget, so a level's ~30 MiB settles in a few seconds without long stalls on the render thread. */
++	static uint32_t next_scan;
++	if (now < next_scan && next_scan - now <= 60)
++		return;
++	next_scan = now + 60;
++	for (int i = 1; i < TEXTURES_NUM && spent < budget_kib; i++) {
++		texture *tex = &texture_slots[i];
++		if (!cm_mig_movable(tex) || tex->last_frame == OBJ_NOT_USED || now - tex->last_frame > CM_MIG_HOT)
++			continue;
++		if (vgl_mem_get_type_by_addr(tex->data) != VGL_MEM_RAM)
++			continue;
++		uint32_t kib = (uint32_t)(vgl_malloc_usable_size(tex->data) >> 10);
++		if (vglCmMoveTex(i, VGL_MEM_VRAM)) {
++			cm_mig_in++; cm_mig_in_kib += kib; spent += kib;
++			continue;
++		}
++		/* No room: move cold textures out until enough is pending free (freed after the GPU is done) */
++		uint32_t freed = 0;
++		for (int j = 1; j < TEXTURES_NUM && freed < kib + 64 && spent < budget_kib; j++) {
++			texture *c = &texture_slots[j];
++			if (!cm_mig_movable(c) || vgl_mem_get_type_by_addr(c->data) != VGL_MEM_VRAM)
++				continue;
++			if (c->last_frame != OBJ_NOT_USED && now - c->last_frame <= CM_MIG_COLD)
++				continue;
++			uint32_t ck = (uint32_t)(vgl_malloc_usable_size(c->data) >> 10);
++			if (vglCmMoveTex(j, VGL_MEM_RAM)) {
++				cm_mig_out++; cm_mig_out_kib += ck; spent += ck; freed += ck;
++			}
++		}
++		if (freed < kib)
++			cm_mig_fail++;
++		break; /* the freed VRAM becomes usable a few frames later */
++	}
++	if (spent > 0)
++		next_scan = now + 5;
++	if (now - cm_mig_last_log >= 600) {
++		cm_mig_last_log = now;
++		uint32_t hot_ram = 0, hot_ram_kib = 0;
++		for (int i = 1; i < TEXTURES_NUM; i++) {
++			texture *tex = &texture_slots[i];
++			if (tex->status == TEX_VALID && tex->data && tex->last_frame != OBJ_NOT_USED && now - tex->last_frame <= 60 &&
++				vgl_mem_get_type_by_addr(tex->data) == VGL_MEM_RAM) {
++				hot_ram++; hot_ram_kib += (uint32_t)(vgl_malloc_usable_size(tex->data) >> 10);
++			}
++		}
++		vgl_log("CMMIG in %u (%u KiB) out %u (%u KiB) no-room %u | drawn in last 60 frames but in RAM: %u (%u KiB) | vram free %u KiB\n",
++			cm_mig_in, cm_mig_in_kib, cm_mig_out, cm_mig_out_kib, cm_mig_fail, hot_ram, hot_ram_kib, (unsigned)(vgl_mem_get_free_space(VGL_MEM_VRAM) >> 10));
++	}
++}
+diff --git a/source/utils/debug_utils.h b/source/utils/debug_utils.h
+index d289d2c..d2d3fe1 100644
+--- a/source/utils/debug_utils.h
++++ b/source/utils/debug_utils.h
+@@ -30,7 +30,10 @@ extern "C" {
+ 
+ // Debugging tool
+ char *get_gxm_error_literal(uint32_t code);
+-#ifdef LOG_ERRORS
++#if defined(LOG_ERRORS) && defined(CM_VGL_LOG)
++extern void cm_vgl_log(const char *fmt, ...);
++#define vgl_log cm_vgl_log
++#elif defined(LOG_ERRORS)
+ #define vgl_log sceClibPrintf
+ #else
+ #define vgl_log(...)
+diff --git a/source/utils/glsl_utils.c b/source/utils/glsl_utils.c
+index d031b47..2ed025c 100644
+--- a/source/utils/glsl_utils.c
++++ b/source/utils/glsl_utils.c
+@@ -1336,7 +1336,7 @@ void glsl_translator_process(shader *s) {
+ 	GLboolean hasPointSize = GL_FALSE, hasFragDepth = GL_FALSE, hasFrontFacing = GL_FALSE, hasFrontColor = GL_FALSE;
+ 	GLboolean hasColor = GL_FALSE;
+ 	size += strlen(glsl_hdr);
+-	if (glsl_precision_low) {
++	if (glsl_precision_low == 1 || (glsl_precision_low == 2 && s->type == GL_FRAGMENT_SHADER)) { /* CM-VITA: 2 = fragment shaders only */
+ 		size += strlen(glsl_precision_hdr);
+ 	}
+ #ifdef HAVE_FFP_SHADER_SUPPORT
+@@ -1489,7 +1489,7 @@ void glsl_translator_process(shader *s) {
+ 		}
+ 	}
+ 	strcat(s->source, glsl_hdr);
+-	if (glsl_precision_low) {
++	if (glsl_precision_low == 1 || (glsl_precision_low == 2 && s->type == GL_FRAGMENT_SHADER)) { /* CM-VITA: 2 = fragment shaders only */
+ 		strcat(s->source, glsl_precision_hdr);
+ 	}
+ 
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 1e83d34..bf386c2 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -667,9 +667,72 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 	}
+ }
+ 
++/* CM-VITA: store DXT1/3/5 textures in linear block layout at their real size.
++ * The swizzled layout pads both dimensions to powers of two (2048x2448 DXT5 takes 8 MiB instead of 4.8).
++ * Linear block rows are align(width, 8) texels wide, as the GPU expects for linear textures. */
++GLboolean vgl_linear_dxt = GL_FALSE;
++int vgl_next_compressed_levels = 0;
++void vglSetNextCompressedLevels(int levels) { vgl_next_compressed_levels = levels; }
++/* only textures whose power-of-two padding is at least this % of their real size go linear (linear sampling is slower) */
++uint32_t vgl_linear_dxt_min_ratio = 150;
++static GLboolean gpu_tex_is_linear(texture *tex) {
++	SceGxmTextureInternal *t = (SceGxmTextureInternal *)&tex->gxm_tex;
++	return (t->control_words[1] & 0xE0000000) == 0x60000000;
++}
++
+ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
++	if (vgl_linear_dxt && !uncompressed &&
++	    (format == SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR || format == SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR || format == SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR)) {
++		if (mip_level) {
++			/* mip levels are not kept for linear DXT textures: the base level is used alone */
++			if (tex->status == TEX_VALID && gpu_tex_is_linear(tex))
++				return;
++		} else if ((uint64_t)nearest_po2(w) * nearest_po2(h) * 100 >= (uint64_t)VGL_ALIGN(w, 8) * VGL_ALIGN(h, 4) * vgl_linear_dxt_min_ratio) {
++			const uint32_t bb = format == SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR ? 8 : 16;
++			const uint32_t dst_row = (VGL_ALIGN(w, 8) / 4) * bb, src_row = ((w + 3) / 4) * bb, rows = (h + 3) / 4;
++#ifdef LOG_ERRORS
++			vgl_log("CMDXT linear %ux%u: %u KiB instead of %u KiB swizzled\n", w, h, dst_row * rows / 1024,
++				(uint32_t)((uint64_t)nearest_po2(w) * nearest_po2(h) * bb / 16 / 1024));
++#endif
++			if (tex->status == TEX_VALID)
++				gpu_free_texture_data(tex);
++			uint8_t *texture_data = (uint8_t *)gpu_alloc_mapped_for_gpu(dst_row * rows);
++			if (!texture_data) {
++				tex->status = TEX_UNINITIALIZED;
++				tex->data = NULL;
++				return;
++			}
++			if (data) {
++				if (dst_row == src_row)
++					vgl_fast_memcpy(texture_data, data, src_row * rows);
++				else
++					for (uint32_t r = 0; r < rows; r++) {
++						vgl_fast_memcpy(texture_data + r * dst_row, (const uint8_t *)data + r * src_row, src_row);
++						vgl_memset(texture_data + r * dst_row + src_row, 0, dst_row - src_row);
++					}
++			} else
++				vgl_memset(texture_data, 0, dst_row * rows);
++			tex->mip_count = 1;
++			vglInitLinearTexture(&tex->gxm_tex, texture_data, format, w, h, 1);
++			tex->palette_data = NULL;
++			tex->status = TEX_VALID;
++			tex->data = texture_data;
++#ifndef TEXTURES_SPEEDHACK
++			tex->last_frame = OBJ_NOT_USED;
++#endif
++			return;
++		}
++	}
++	/* CM-VITA: a level-0 upload into an existing texture of the same size/format rewrites it in place
++	 * (no free + reallocate: the old block is only released after the GPU is done, so the two coexist) */
++	GLboolean cm_reuse = GL_FALSE;
++	if (tex->status == TEX_VALID && !mip_level && tex->data && !uncompressed) {
++		uint32_t cw, ch;
++		vglGetTexSizes(&tex->gxm_tex, &cw, &ch);
++		cm_reuse = cw == w && ch == h && vglGetTexFormat(&tex->gxm_tex) == format;
++	}
+ 	// If there's already a texture in passed texture object we first dealloc it
+-	if (tex->status == TEX_VALID && !mip_level) {
++	if (tex->status == TEX_VALID && !mip_level && !cm_reuse) {
+ 		gpu_free_texture_data(tex);
+ 	}
+ 
+@@ -711,6 +774,11 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 			if (!texture_data) {
+ 				// Reallocation in the same mspace failed, try manually.
+ 				texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++				if (!texture_data) {
++					/* CM-VITA: out of GPU memory: keep the levels we have instead of writing through NULL */
++					vgl_log("%s:%d CM: no memory for mip level %d (%d bytes); texture keeps %d level(s)\n", __FILE__, __LINE__, mip_level, tex_size, tex->mip_count);
++					return;
++				}
+ 				const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
+ 				vgl_memcpy(texture_data, tex->data, old_data_size);
+ 				gpu_free_texture_data(tex);
+@@ -719,11 +787,29 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 			// Set new mip count.
+ 			mip_count = mip_level;
+ 		}
++	} else if (cm_reuse) {
++		mip_count = tex->mip_count - 1;
++		tex_width = w;
++		tex_height = h;
++		texture_data = tex->data;
+ 	} else {
+ 		mip_count = mip_level;
+ 		tex_width = w;
+ 		tex_height = h;
+-		texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++		/* CM-VITA: the caller announced the level count: allocate the whole chain now, so the
++		 * per-level uploads that follow never grow the block (grow = realloc + copy + peak of both) */
++		if (vgl_next_compressed_levels > 1) {
++			mip_count = vgl_next_compressed_levels - 1;
++			texture_data = gpu_alloc_mapped_for_gpu(gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format));
++			if (!texture_data) {
++				mip_count = 0;
++				texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++			}
++		} else
++			texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++		vgl_next_compressed_levels = 0;
++		if (!texture_data)
++			vgl_log("%s:%d CM: no memory for a %ux%u compressed texture (%d bytes)\n", __FILE__, __LINE__, w, h, tex_size);
+ 	}
+ 
+ 	// Initializing texture data buffer
+@@ -815,6 +901,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ }
+ 
+ void gpu_alloc_mipmaps(int level, texture *tex) {
++	if (tex->cm_tiled) return; /* CM-VITA: tiled textures keep one level */
+ 	// Getting current mipmap count in passed texture
+ 	int count = tex->mip_count - 1;
+ 
+@@ -1024,3 +1111,11 @@ void gpu_alloc_planar_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format
+ #endif
+ 	}
+ }
++
++void vglUseLinearDXT(GLboolean val) {
++	vgl_linear_dxt = val;
++}
++
++void vglSetLinearDXTMinRatio(uint32_t percent) {
++	vgl_linear_dxt_min_ratio = percent;
++}
+diff --git a/source/utils/gpu_utils.h b/source/utils/gpu_utils.h
+index 8abf57b..b7c705b 100644
+--- a/source/utils/gpu_utils.h
++++ b/source/utils/gpu_utils.h
+@@ -152,6 +152,7 @@ void gpu_alloc_planar_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format
+ 
+ // Dealloc a texture data
+ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture *tex) {
++	tex->cm_tiled = 0;
+ 	// Deallocating texture
+ 	if (tex->data != NULL) {
+ #ifdef HAVE_TEX_CACHE
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 332d7f4..caac1c8 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1263,6 +1263,7 @@ void *vglRealloc(void *ptr, uint32_t size);
+ 
+ // Change the total memory to use for internal circular pools to use in vitaGL. Disabled with NO_CIRCULAR_POOL. Default value: 32 * 1024 * 1024.
+ void vglSetCircularPoolSize(uint32_t size);
++void vglBufferSubDataUnsynchronized(GLenum target, GLintptr offset, GLsizeiptr size, const void *data); // CM-VITA
+ 
+ // Set color for the commit hash text during a custom splashscreen rendering
+ void vglSetCustomSplashscreenHashColor(float r, float g, float b, float a);
+@@ -1341,6 +1342,9 @@ void vglUseCachedMem(GLboolean use);
+ 
+ // Makes the GLSL translator use low precision variables (eg: float -> half).
+ void vglUseLowPrecision(GLboolean val);
++void vglUseLinearDXT(GLboolean val); // CM-VITA: DXT1/3/5 at real size in linear block layout (no mipmaps)
++void vglSetNextCompressedLevels(int levels); // CM-VITA: level count of the next compressed level-0 allocation
++void vglSetLinearDXTMinRatio(uint32_t percent); // CM-VITA: go linear only when po2 padding >= percent of real size
+ 
+ // Allows to swap between triple and double buffering. Default value: GL_TRUE.
+ void vglUseTripleBuffering(GLboolean usage);

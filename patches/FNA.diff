@@ -1,0 +1,2325 @@
+diff --git a/FNA.Core.csproj b/FNA.Core.csproj
+index fe60c19..6f4b557 100644
+--- a/FNA.Core.csproj
++++ b/FNA.Core.csproj
+@@ -20,6 +20,10 @@
+ 		<Message Importance="High" Text="Loaded property overrides from '$(FNASettingsPropsFilePath)'" Condition="Exists('$(FNASettingsPropsFilePath)')" />
+ 	</Target>
+ 	<ItemGroup>
++		<Compile Include="src\Graphics\CMAlphaMap.cs" />
++		<Compile Include="src\Content\CMNativeStream.cs" />
++		<Compile Include="src\Content\CMLoadStats.cs" />
++		<Compile Include="src\Content\CMPrefetch.cs" />
+ 		<Compile Include="src\Audio\AudioCategory.cs" />
+ 		<Compile Include="src\Audio\AudioChannels.cs" />
+ 		<Compile Include="src\Audio\AudioEmitter.cs" />
+diff --git a/src/Audio/WaveBank.cs b/src/Audio/WaveBank.cs
+index 9a7a1b2..0195dcb 100644
+--- a/src/Audio/WaveBank.cs
++++ b/src/Audio/WaveBank.cs
+@@ -81,6 +81,24 @@ namespace Microsoft.Xna.Framework.Audio
+ 				throw new ArgumentNullException("nonStreamingWaveBankFilename", "This method does not accept null for this parameter.");
+ 			}
+ 
++			/* CM-VITA: FNA_STREAM_WAVEBANKS=<name>[;<name>...] opens the listed in-memory banks through the
++			 * streaming path instead (FAudio reads the entries from the file on demand), so a large bank does
++			 * not sit in RAM. Off unless the variable is set. */
++			string streamList = Environment.GetEnvironmentVariable("FNA_STREAM_WAVEBANKS");
++			if (!string.IsNullOrEmpty(streamList))
++			{
++				string leaf = Path.GetFileName(nonStreamingWaveBankFilename.Replace('\\', '/'));
++				foreach (string entry in streamList.Split(';'))
++				{
++					if (entry.Length > 0 && string.Equals(entry.Trim(), leaf, StringComparison.OrdinalIgnoreCase))
++					{
++						InitStreaming(audioEngine, nonStreamingWaveBankFilename);
++						FNALoggerEXT.LogInfo("WaveBank " + leaf + ": in-memory bank opened as streaming (FNA_STREAM_WAVEBANKS)");
++						return;
++					}
++				}
++			}
++
+ 			bankData = TitleContainer.ReadToPointer(
+ 				nonStreamingWaveBankFilename,
+ 				out bankDataLen
+@@ -121,6 +139,11 @@ namespace Microsoft.Xna.Framework.Audio
+ 				throw new ArgumentNullException("streamingWaveBankFilename", "This method does not accept null for this parameter.");
+ 			}
+ 
++			InitStreaming(audioEngine, streamingWaveBankFilename);
++		}
++
++		private void InitStreaming(AudioEngine audioEngine, string streamingWaveBankFilename)
++		{
+ 			string safeName = MonoGame.Utilities.FileHelpers.NormalizeFilePathSeparators(
+ 				streamingWaveBankFilename
+ 			);
+diff --git a/src/Content/CMLoadStats.cs b/src/Content/CMLoadStats.cs
+new file mode 100644
+index 0000000..81260f5
+--- /dev/null
++++ b/src/Content/CMLoadStats.cs
+@@ -0,0 +1,36 @@
++/* CM-VITA: per-asset load timing (CM_LOAD_STATS=1): file read, LZX decompression, alpha map, GPU upload. */
++using System;
++using System.Diagnostics;
++
++namespace Microsoft.Xna.Framework.Content
++{
++	internal static class CMLoadStats
++	{
++		static readonly bool on = Environment.GetEnvironmentVariable("CM_LOAD_STATS") == "1";
++		static double alphaMs, uploadMs;
++		static string name; static int csize, dsize; static double readMs, lzxMs;
++		static double Ms(long a, long b) { return (b - a) * 1000.0 / Stopwatch.Frequency; }
++		internal static void Lzx(string asset, int c, int d, long t0, long t1, long t2)
++		{
++			if (!on) return;
++			Flush();
++			name = asset; csize = c; dsize = d; readMs = Ms(t0, t1); lzxMs = Ms(t1, t2);
++		}
++		internal static void Prefetched(string asset, int d)
++		{
++			if (!on) return;
++			Flush();
++			name = asset + " (prefetched)"; csize = 0; dsize = d; readMs = 0; lzxMs = 0;
++		}
++		internal static void Alpha(long t0) { if (on) alphaMs += Ms(t0, Stopwatch.GetTimestamp()); }
++		internal static void Upload(long t0, int w, int h, int level) { if (on) uploadMs += Ms(t0, Stopwatch.GetTimestamp()); }
++		internal static void Flush()
++		{
++			if (!on || name == null) return;
++			if (dsize >= 256 * 1024)
++				FNALoggerEXT.LogInfo(string.Format("LOADSTAT {0}: {1} KiB -> {2} KiB, read {3:F0} ms, lzx {4:F0} ms, alphamap {5:F0} ms, upload {6:F0} ms",
++					name, csize >> 10, dsize >> 10, readMs, lzxMs, alphaMs, uploadMs));
++			name = null; alphaMs = uploadMs = 0;
++		}
++	}
++}
+diff --git a/src/Content/CMNativeStream.cs b/src/Content/CMNativeStream.cs
+new file mode 100644
+index 0000000..a922d49
+--- /dev/null
++++ b/src/Content/CMNativeStream.cs
+@@ -0,0 +1,56 @@
++/* CM-VITA: a writable memory stream over native (malloc) memory, freed on Dispose. ContentManager decompresses
++ * large XNB files into these instead of managed byte[]s: the Mono GC heap is capped (CM_GC_MAX_HEAP) and a single
++ * 16 MiB texture array allocated mid-level threw OutOfMemoryException (the theatre crash), while the native heap
++ * has ~90 MiB free. Texture2DReader uploads straight from Pointer, so no managed copy is made at all. */
++using System;
++using System.IO;
++using System.Runtime.InteropServices;
++
++namespace Microsoft.Xna.Framework.Content
++{
++	internal sealed unsafe class CMNativeStream : UnmanagedMemoryStream
++	{
++		byte* mem;
++		long memSize;
++
++		public CMNativeStream(long size)
++		{
++			mem = (byte*) NativeMemory.Alloc((nuint) Math.Max(size, 1));
++			memSize = Math.Max(size, 1);
++			Initialize(mem, size, size, FileAccess.ReadWrite);
++		}
++
++		public byte* Pointer => mem;
++
++		[System.Runtime.InteropServices.DllImport("FNA3D", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		static extern void CM_PrehalveForget(byte* start, byte* end);
++
++		/* alpha map of a Texture2D's level 0, built by CMPrefetch's worker; Texture2DReader uses it */
++		internal Microsoft.Xna.Framework.Graphics.CMAlphaMap PrebuiltAlpha;
++
++		protected override void Dispose(bool disposing)
++		{
++			base.Dispose(disposing);
++			if (mem != null)
++			{
++				CM_PrehalveForget(mem, mem + memSize);
++				NativeMemory.Free(mem);
++				mem = null;
++			}
++		}
++
++		~CMNativeStream()
++		{
++			Dispose(false);
++		}
++
++		internal static readonly int Threshold = ParseThreshold();
++		static int ParseThreshold()
++		{
++			string e = Environment.GetEnvironmentVariable("CM_XNB_NATIVE_MIN_KB");
++			int kb;
++			if (e != null && int.TryParse(e, out kb)) return kb < 0 ? int.MaxValue : kb * 1024;
++			return 256 * 1024;
++		}
++	}
++}
+diff --git a/src/Content/CMPrefetch.cs b/src/Content/CMPrefetch.cs
+new file mode 100644
+index 0000000..f943c7f
+--- /dev/null
++++ b/src/Content/CMPrefetch.cs
+@@ -0,0 +1,390 @@
++/* CM-VITA: startup load prefetch.
++ *
++ * At startup the game loads ~85 compressed XNB textures one after another on the main thread; reading and
++ * LZX-decompressing them took ~15 s of the ~45 s startup. The first launch records the order (CM_LOAD_ORDER,
++ * "key<TAB>size" per line). Later launches start two worker threads (they run on the cores the game thread does
++ * not use) that read and decompress the files in that order, and build each DXT texture's alpha map, keeping at
++ * most 32 MiB of finished data waiting. ContentManager takes the finished stream when the game asks for the
++ * asset; anything not ready yet (or not in the list) is loaded the normal way, so a stale list only costs the
++ * prefetch. The prefetch window closes after 15 s without a compressed load; leftovers are freed then.
++ *
++ * Phases: every later burst of loads (entering a level, the world map, a boss) is a phase too, named after the
++ * first asset it asks for: the first time it is recorded to load-order-<asset>.txt next to CM_LOAD_ORDER, later
++ * times that asset starts the workers on the rest of the list. When the game's order drifts (more than a quarter
++ * loaded normally), the file is rewritten from what was actually loaded.
++ * CM_PREFETCH=0 disables it (and the recording). */
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Threading;
++using Microsoft.Xna.Framework.Graphics;
++
++namespace Microsoft.Xna.Framework.Content
++{
++	internal static class CMPrefetch
++	{
++		sealed class Item
++		{
++			public string Key;
++			public int Size;
++			public int State; /* 0 waiting, 1 decoding, 2 ready, 3 taken/given up, 4 failed */
++			public Stream Data;
++			public byte[] Header; /* the file's 14-byte XNB header (format, version), so the game need not open it */
++		}
++
++		const long StartupBudget = 32L << 20, PhaseBudget = 12L << 20; /* level phases: the heap is fragmented by then */
++		static long Budget = StartupBudget;
++		const int GapMs = 15000;
++		static readonly int Workers = Math.Max(1, Math.Min(4, int.TryParse(Environment.GetEnvironmentVariable("CM_PREFETCH_WORKERS"), out int cmW) ? cmW : 3));
++		static readonly object sync = new object();
++		static readonly string orderFile = Environment.GetEnvironmentVariable("CM_LOAD_ORDER");
++		static readonly bool enabled = !string.IsNullOrEmpty(orderFile) && Environment.GetEnvironmentVariable("CM_PREFETCH") != "0";
++		static int mode; /* 0 not started, 1 recording, 2 prefetching, 3 idle between phases */
++		static int gen;            /* phase number: workers of an older phase stop */
++		static string phaseFile;   /* file of the current phase */
++		static string phaseName;
++		static List<string> actual; /* keys loaded in this prefetching phase, to refresh a drifted list */
++		static bool watchStarted;
++		static List<string> rec;
++		static HashSet<string> recSeen;
++		static Item[] items;
++		static Dictionary<string, Item> byKey;
++		static int nextItem;
++		static long outstanding;
++		static long lastLoad;
++		static int hits, misses;
++		static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
++
++		static readonly bool prehalf = Environment.GetEnvironmentVariable("CM_PREHALF") != "0";
++		[System.Runtime.InteropServices.DllImport("FNA3D", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		static extern unsafe int CM_PrehalveDXT(byte* src, int format, int w, int h, int levels);
++
++		static void Log(string m)
++		{
++			Action<string> l = FNALoggerEXT.LogInfo;
++			if (l != null) l(m); else Console.WriteLine(m);
++		}
++
++		static void Start()
++		{
++			if (mode != 0) return;
++			if (!enabled) { mode = 3; return; }
++			StartPhase(orderFile, "startup", null);
++		}
++
++		static string PhaseFileFor(string key)
++		{
++			var sb = new System.Text.StringBuilder();
++			foreach (char c in key) sb.Append(char.IsLetterOrDigit(c) ? char.ToLowerInvariant(c) : '_');
++			string dir = Path.GetDirectoryName(orderFile);
++			return Path.Combine(dir ?? "", "load-order-" + sb + ".txt");
++		}
++
++		/* lock held */
++		static void StartPhase(string file, string name, string trigger)
++		{
++			gen += 1;
++			phaseFile = file;
++			phaseName = name;
++			Budget = name == "startup" ? StartupBudget : PhaseBudget;
++			nextItem = 0;
++			outstanding = 0;
++			hits = 0;
++			misses = 0;
++			lastLoad = clock.ElapsedMilliseconds;
++			List<Item> list = null;
++			try
++			{
++				if (File.Exists(file))
++				{
++					list = new List<Item>();
++					var seen = new HashSet<string>();
++					foreach (string line in File.ReadAllLines(file))
++					{
++						string[] f = line.Split('\t');
++						int sz;
++						if (f.Length < 2 || !int.TryParse(f[1], out sz) || !seen.Add(f[0])) continue;
++						if (f[0] == trigger) continue; /* being loaded right now */
++						list.Add(new Item { Key = f[0], Size = sz });
++					}
++				}
++			}
++			catch (Exception e)
++			{
++				Log("CM-VITA prefetch: cannot read " + file + ": " + e.Message);
++				list = null;
++			}
++			if (list != null && list.Count > 0)
++			{
++				items = list.ToArray();
++				byKey = new Dictionary<string, Item>();
++				foreach (Item it in items) byKey[it.Key] = it;
++				actual = new List<string>();
++				mode = 2;
++				int g = gen;
++				for (int i = 0; i < Workers; i += 1)
++				{
++					Thread t = new Thread(() => Worker(g));
++					t.IsBackground = true;
++					t.Name = "cm-prefetch" + i;
++					t.Start();
++				}
++				Log("CM-VITA prefetch: phase " + name + ": " + items.Length + " assets from " + file + ", " + Workers + " workers");
++			}
++			else
++			{
++				items = null;
++				byKey = null;
++				rec = new List<string>();
++				recSeen = new HashSet<string>();
++				mode = 1;
++				Log("CM-VITA prefetch: phase " + name + ": recording the load order to " + file);
++			}
++			if (!watchStarted)
++			{
++				watchStarted = true;
++				Thread w = new Thread(Watch);
++				w.IsBackground = true;
++				w.Name = "cm-prefetch-watch";
++				w.Start();
++			}
++		}
++
++		/* lock held: a compressed load after the last phase closed starts a new phase named after it */
++		static void MaybeNewPhase(string key)
++		{
++			if (mode != 3 || !enabled || orderFile == null) return;
++			StartPhase(PhaseFileFor(key), key, key);
++		}
++
++		/* called by ContentManager for every compressed XNB (main thread) */
++		internal static void Record(string key, int size)
++		{
++			lock (sync)
++			{
++				if (mode == 0) Start();
++				MaybeNewPhase(key);
++				lastLoad = clock.ElapsedMilliseconds;
++				if (mode == 1 && recSeen.Add(key)) rec.Add(key + "\t" + size);
++				if (mode == 2 && actual != null) actual.Add(key + "\t" + size);
++			}
++		}
++
++		/* CM-VITA: the finished asset with its XNB header, taken before the game opens the file: during startup
++		 * the game thread's own file opens queued behind the workers' reads on the memory card (~20 ms each).
++		 * Returns null when the asset is not (or not yet) prefetched; the caller then loads it normally. */
++		internal static Stream TakeEarly(string key, out byte[] header)
++		{
++			header = null;
++			if (!enabled) return null;
++			lock (sync)
++			{
++				if (mode != 2 || byKey == null) return null;
++				Item it;
++				if (!byKey.TryGetValue(key, out it) || it.State == 0 || it.State >= 3) return null;
++			}
++			Stream d = Take(key);
++			if (d == null) return null;
++			lock (sync) { Item it; if (byKey.TryGetValue(key, out it)) header = it.Header; }
++			if (header == null) { d.Dispose(); return null; }
++			return d;
++		}
++
++		internal static Stream Take(string key)
++		{
++			lock (sync)
++			{
++				if (mode == 0) Start();
++				MaybeNewPhase(key);
++				if (mode != 2) return null;
++				lastLoad = clock.ElapsedMilliseconds;
++				Item it;
++				if (!byKey.TryGetValue(key, out it)) { misses += 1; return null; }
++				if (it.State == 0) { it.State = 3; misses += 1; return null; } /* not started: cheaper to load it here */
++				if (it.State == 1) { long tw = System.Diagnostics.Stopwatch.GetTimestamp(); while (it.State == 1) Monitor.Wait(sync); gWait += System.Diagnostics.Stopwatch.GetTimestamp() - tw; }
++				if (it.State != 2) { misses += 1; return null; }
++				Stream d = it.Data;
++				it.Data = null;
++				it.State = 3;
++				outstanding -= it.Size;
++				hits += 1;
++				Monitor.PulseAll(sync);
++				return d;
++			}
++		}
++
++		[System.Runtime.InteropServices.DllImport("FNA3D", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		static extern int CM_ThreadUseCore3();
++
++		static void Worker(int g)
++		{
++			/* CM-VITA: the workers may also use core 3 (host.c; only when CapUnlocker makes it available) */
++			try { CM_ThreadUseCore3(); } catch (Exception) { }
++			for (;;)
++			{
++				Item it = null;
++				lock (sync)
++				{
++					for (;;)
++					{
++						if (mode != 2 || gen != g) return;
++						while (nextItem < items.Length && items[nextItem].State != 0) nextItem += 1;
++						if (nextItem >= items.Length) return;
++						Item c = items[nextItem];
++						if (outstanding > 0 && outstanding + c.Size > Budget) { long tw = System.Diagnostics.Stopwatch.GetTimestamp(); Monitor.Wait(sync, 250); wWait += System.Diagnostics.Stopwatch.GetTimestamp() - tw; continue; }
++						it = c;
++						it.State = 1;
++						outstanding += it.Size;
++						nextItem += 1;
++						break;
++					}
++				}
++				Stream data = null;
++				byte[] hdr = null;
++				try { data = Decode(it.Key, out hdr); }
++				catch (OutOfMemoryException)
++				{
++					/* never compete with the game for memory: give up the rest of this phase */
++					Log("CM-VITA prefetch: " + it.Key + ": out of memory; phase " + phaseName + " stops prefetching");
++					lock (sync) { if (gen == g) { gen += 1; if (mode == 2) { foreach (Item x in items) if (x.State == 2) { x.Data.Dispose(); x.Data = null; x.State = 3; } outstanding = 0; } } }
++				}
++				catch (Exception e) { Log("CM-VITA prefetch: " + it.Key + ": " + e.GetType().Name + " " + e.Message); }
++				lock (sync)
++				{
++					if (data != null && mode == 2 && gen == g) { it.Data = data; it.Header = hdr; it.State = 2; }
++					else { it.State = 4; outstanding = Math.Max(0, outstanding - it.Size); if (data != null) data.Dispose(); }
++					Monitor.PulseAll(sync);
++				}
++			}
++		}
++
++		static long wRead, wLzx, wPost, wBytes, wWait, gWait; /* worker time (Stopwatch ticks) for the phase report */
++		static string WorkerTimes()
++		{
++			double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
++			return string.Format("workers: open+read {0:F0} ms, lzx {1:F0} ms, alpha+half {2:F0} ms, waiting on budget {3:F0} ms, {4} MiB; game thread waited {5:F0} ms", wRead * f, wLzx * f, wPost * f, wWait * f, wBytes >> 20, gWait * f);
++		}
++
++		static Stream Decode(string key, out byte[] header)
++		{
++			header = null;
++			using (Stream fs = TitleContainer.OpenStream(key + ".xnb"))
++			{
++				byte[] h = new byte[14];
++				header = h;
++				int got = 0, n;
++				while (got < h.Length && (n = fs.Read(h, got, h.Length - got)) > 0) got += n;
++				if (got < 14 || h[0] != 'X' || h[1] != 'N' || h[2] != 'B') return null;
++				byte version = h[4];
++				if ((h[5] & 0x80) == 0) return null; /* not compressed */
++				int xnbLength = BitConverter.ToInt32(h, 6);
++				int decompressedSize = BitConverter.ToInt32(h, 10);
++				long t0, t1;
++				long tOpen = System.Diagnostics.Stopwatch.GetTimestamp();
++				Stream d = ContentManager.CMDecompress(fs, xnbLength - 14, decompressedSize, key, out t0, out t1);
++				long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
++				CMNativeStream ns = d as CMNativeStream;
++				if (ns != null && version == 5 && h[3] == 'w' && Environment.GetEnvironmentVariable("CM_ALPHAMAP") != "0")
++				{
++					try { ns.PrebuiltAlpha = TextureAlpha(ns); } catch (Exception) { ns.PrebuiltAlpha = null; }
++				}
++				long t3 = System.Diagnostics.Stopwatch.GetTimestamp();
++				lock (sync) { wRead += t1 - tOpen; wLzx += t2 - t1; wPost += t3 - t2; wBytes += decompressedSize; }
++				return d;
++			}
++		}
++
++		/* alpha map of a Texture2D XNB body (Texture2DReader layout, XNA 4): reader list, shared count, type id,
++		 * format, width, height, level count, level 0 size, level 0 data */
++		static unsafe CMAlphaMap TextureAlpha(CMNativeStream ns)
++		{
++			byte* p = ns.Pointer;
++			long len = ns.Length;
++			long o = 0;
++			Func<int> r7 = () =>
++			{
++				int v = 0, sh = 0;
++				for (;;)
++				{
++					if (o >= len) throw new EndOfStreamException();
++					byte b = p[o++];
++					v |= (b & 0x7F) << sh;
++					sh += 7;
++					if (b < 128) return v;
++				}
++			};
++			Func<int> r32 = () =>
++			{
++				if (o + 4 > len) throw new EndOfStreamException();
++				int v = p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (p[o + 3] << 24);
++				o += 4;
++				return v;
++			};
++			int readers = r7();
++			string first = null;
++			for (int i = 0; i < readers; i += 1)
++			{
++				int sl = r7();
++				if (o + sl > len) return null;
++				string nm = System.Text.Encoding.UTF8.GetString(p + o, sl);
++				o += sl;
++				if (i == 0) first = nm;
++				r32();
++			}
++			r7(); /* shared resources */
++			if (r7() != 1 || first == null || !first.StartsWith("Microsoft.Xna.Framework.Content.Texture2DReader")) return null;
++			int fmt = r32(), w = r32(), hgt = r32();
++			int levels = r32();
++			int size0 = r32();
++			if (fmt < (int) SurfaceFormat.Dxt1 || fmt > (int) SurfaceFormat.Dxt5 || o + size0 > len) return null;
++			CMAlphaMap map = CMAlphaMap.Build(p, (int) o, size0, w, hgt, (SurfaceFormat) fmt);
++			/* large DXT textures are stored at half size on the Vita: do that conversion here, on this core */
++			if (prehalf) CM_PrehalveDXT(p + o, fmt, w, hgt, levels);
++			return map;
++		}
++
++		static void Watch()
++		{
++			for (;;)
++			{
++				Thread.Sleep(500);
++				lock (sync)
++				{
++					if (mode == 0 || mode == 3) continue;
++					if (clock.ElapsedMilliseconds - lastLoad < GapMs) continue;
++					int min = phaseName == "startup" ? 10 : 5;
++					if (mode == 1)
++					{
++						if (rec.Count >= min)
++						{
++							try { File.WriteAllLines(phaseFile, rec); Log("CM-VITA prefetch: phase " + phaseName + ": recorded " + rec.Count + " assets"); }
++							catch (Exception e) { Log("CM-VITA prefetch: cannot write " + phaseFile + ": " + e.Message); }
++						}
++						rec = null;
++						recSeen = null;
++					}
++					else if (mode == 2)
++					{
++						int left = 0;
++						foreach (Item it in items)
++						{
++							if (it.State == 2) { it.Data.Dispose(); it.Data = null; it.State = 3; left += 1; }
++						}
++						outstanding = 0;
++						Log("CM-VITA prefetch: phase " + phaseName + " done, " + hits + " used, " + misses + " loaded normally, " + left + " unused freed; " + WorkerTimes());
++						/* the game's order drifted: keep what it actually loaded for next time */
++						if (actual != null && actual.Count >= min && (misses * 4 > hits + misses || left * 4 > items.Length))
++						{
++							try { File.WriteAllLines(phaseFile, actual); Log("CM-VITA prefetch: phase " + phaseName + ": list refreshed (" + actual.Count + " assets)"); }
++							catch (Exception e) { Log("CM-VITA prefetch: cannot write " + phaseFile + ": " + e.Message); }
++						}
++						actual = null;
++					}
++					mode = 3;
++					gen += 1; /* stops this phase's workers */
++					Monitor.PulseAll(sync);
++				}
++			}
++		}
++	}
++}
+diff --git a/src/Content/ContentManager.cs b/src/Content/ContentManager.cs
+index a07e13e..8d9dfc6 100644
+--- a/src/Content/ContentManager.cs
++++ b/src/Content/ContentManager.cs
+@@ -291,6 +291,36 @@ namespace Microsoft.Xna.Framework.Content
+ 			}
+ 
+ 			object result = null;
++
++			/* CM-VITA: an asset the prefetch workers already decompressed is read without opening its file */
++			if (GetType() == typeof(ContentManager))
++			{
++				string cmKey = Path.Combine(RootDirectory, assetName);
++				byte[] cmHdr;
++				Stream pre = CMPrefetch.TakeEarly(cmKey, out cmHdr);
++				if (pre != null)
++				{
++					int cmSize = BitConverter.ToInt32(cmHdr, 10);
++					if (pre.Length == cmSize && targetPlatformIdentifiers.Contains((char) cmHdr[3]))
++					{
++						CMLoadStats.Prefetched(assetName, cmSize);
++						CMPrefetch.Record(cmKey, cmSize);
++						pre.Seek(0, SeekOrigin.Begin);
++						using (ContentReader reader = new ContentReader(this, pre, assetName, cmHdr[4], (char) cmHdr[3], recordDisposableObject))
++						{
++							result = reader.ReadAsset<T>();
++							GraphicsResource resource = result as GraphicsResource;
++							if (resource != null)
++							{
++								resource.Name = assetName;
++							}
++						}
++						return (T) result;
++					}
++					pre.Dispose();
++				}
++			}
++
+ 			Stream stream;
+ 			try
+ 			{
+@@ -490,49 +520,96 @@ namespace Microsoft.Xna.Framework.Content
+ 				int compressedSize = xnbLength - 14;
+ 				int decompressedSize = xnbReader.ReadInt32();
+ 
+-				// This will replace the XNB stream at the end
+-				MemoryStream decompressedStream = new MemoryStream(
+-					new byte[decompressedSize],
+-					0,
+-					decompressedSize,
+-					true,
+-					true // This MUST be true! Readers may need GetBuffer()!
++				/* CM-VITA: startup textures may already have been decompressed on another core (CMPrefetch) */
++				string cmKey = Path.Combine(RootDirectory, originalAssetName);
++				Stream decompressedStream = CMPrefetch.Take(cmKey);
++				if (decompressedStream != null && decompressedStream.Length != decompressedSize)
++				{
++					decompressedStream.Dispose();
++					decompressedStream = null;
++				}
++				if (decompressedStream != null)
++				{
++					CMLoadStats.Prefetched(originalAssetName, decompressedSize);
++				}
++				else
++				{
++					long t0, t1;
++					decompressedStream = CMDecompress(stream, compressedSize, decompressedSize, originalAssetName, out t0, out t1);
++					CMLoadStats.Lzx(originalAssetName, compressedSize, decompressedSize, t0, t1, System.Diagnostics.Stopwatch.GetTimestamp());
++				}
++				CMPrefetch.Record(cmKey, decompressedSize);
++				decompressedStream.Seek(0, SeekOrigin.Begin);
++				reader = new ContentReader(
++					this,
++					decompressedStream,
++					originalAssetName,
++					version,
++					platform,
++					recordDisposableObject
+ 				);
+-
+-				/* Read in the whole XNB file at once, into a temp buffer.
+-				 * For slow disks, the extra malloc is more than worth the
+-				 * performance improvement from not constantly fread()ing!
+-				 */
+-				MemoryStream compressedStream = new MemoryStream(
+-					new byte[compressedSize],
+-					0,
+-					compressedSize,
+-					true,
+-					true
++			}
++			else
++			{
++				reader = new ContentReader(
++					this,
++					stream,
++					originalAssetName,
++					version,
++					platform,
++					recordDisposableObject
+ 				);
+-				stream.Read(compressedStream.GetBuffer(), 0, compressedSize);
++			}
++			return reader;
++		}
+ 
++		/* CM-VITA: reads compressedSize bytes of an XNB body from stream and LZX-decompresses them. Large files
++		 * go to native memory (CMNativeStream). Thread-safe (used by CMPrefetch's workers). Returns the
++		 * decompressed stream at position 0. */
++		internal static Stream CMDecompress(Stream stream, int compressedSize, int decompressedSize, string name, out long t0, out long t1)
++		{
++			bool cmNative = decompressedSize >= CMNativeStream.Threshold;
++			Stream decompressedStream = cmNative ? (Stream) new CMNativeStream(decompressedSize) : new MemoryStream(
++				new byte[decompressedSize],
++				0,
++				decompressedSize,
++				true,
++				true // This MUST be true! Readers may need GetBuffer()!
++			);
++			t0 = System.Diagnostics.Stopwatch.GetTimestamp();
++			Stream compressedStream;
++			if (cmNative)
++			{
++				CMNativeStream ns = new CMNativeStream(compressedSize);
++				unsafe
++				{
++					Span<byte> dst = new Span<byte>(ns.Pointer, compressedSize);
++					int got = 0, n;
++					while (got < compressedSize && (n = stream.Read(dst.Slice(got))) > 0) got += n;
++				}
++				compressedStream = ns;
++			}
++			else
++			{
++				MemoryStream ms = new MemoryStream(new byte[compressedSize], 0, compressedSize, true, true);
++				int got = 0, n;
++				while (got < compressedSize && (n = stream.Read(ms.GetBuffer(), got, compressedSize - got)) > 0) got += n;
++				compressedStream = ms;
++			}
++			t1 = System.Diagnostics.Stopwatch.GetTimestamp();
++			try
++			{
+ 				// Default window size for XNB encoded files is 64Kb (need 16 bits to represent it)
+ 				LzxDecoder dec = new LzxDecoder(16);
+-				int decodedBytes = 0;
+ 				long pos = 0;
+-
+ 				while (pos < compressedSize)
+ 				{
+-					/* The compressed stream is separated into blocks that will
+-					 * decompress into 32kB or some other size if specified.
+-					 * Normal, 32kB output blocks will have a short indicating
+-					 * the size of the block before the block starts. Blocks
+-					 * that have a defined output will be preceded by a byte of
+-					 * value 0xFF (255), then a short indicating the output size
+-					 * and another for the block size. All shorts for these
+-					 * cases are encoded in big endian order.
+-					 */
++					/* The compressed stream is separated into blocks that will decompress into 32kB or some
++					 * other size if specified (0xFF, then big-endian output size and block size). */
+ 					int hi = compressedStream.ReadByte();
+ 					int lo = compressedStream.ReadByte();
+ 					int block_size = (hi << 8) | lo;
+-					int frame_size = 0x8000; // Frame size is 32kB by default
+-					// Does this block define a frame size?
++					int frame_size = 0x8000;
+ 					if (hi == 0xFF)
+ 					{
+ 						hi = lo;
+@@ -547,47 +624,31 @@ namespace Microsoft.Xna.Framework.Content
+ 					{
+ 						pos += 2;
+ 					}
+-					// Either says there is nothing to decode
+ 					if (block_size == 0 || frame_size == 0)
+ 					{
+ 						break;
+ 					}
+ 					dec.Decompress(compressedStream, block_size, decompressedStream, frame_size);
+ 					pos += block_size;
+-					decodedBytes += frame_size;
+-					/* Reset the position of the input just in case the bit
+-					 * buffer read in some unused bytes.
+-					 */
+ 					compressedStream.Seek(pos, SeekOrigin.Begin);
+ 				}
+-				if (decompressedStream.Position != decompressedSize)
+-				{
+-					throw new ContentLoadException(
+-						"Decompression of " + originalAssetName + " failed. "
+-					);
+-				}
+-				decompressedStream.Seek(0, SeekOrigin.Begin);
+-				reader = new ContentReader(
+-					this,
+-					decompressedStream,
+-					originalAssetName,
+-					version,
+-					platform,
+-					recordDisposableObject
+-				);
+ 			}
+-			else
++			catch
+ 			{
+-				reader = new ContentReader(
+-					this,
+-					stream,
+-					originalAssetName,
+-					version,
+-					platform,
+-					recordDisposableObject
+-				);
++				decompressedStream.Dispose();
++				throw;
+ 			}
+-			return reader;
++			finally
++			{
++				compressedStream.Dispose();
++			}
++			if (decompressedStream.Position != decompressedSize)
++			{
++				decompressedStream.Dispose();
++				throw new ContentLoadException("Decompression of " + name + " failed. ");
++			}
++			decompressedStream.Seek(0, SeekOrigin.Begin);
++			return decompressedStream;
+ 		}
+ 
+ 		private Stream CheckRawExtensions(string assetName, string[] extensions)
+diff --git a/src/Content/ContentReaders/Texture2DReader.cs b/src/Content/ContentReaders/Texture2DReader.cs
+index e54d68e..bcc5bab 100644
+--- a/src/Content/ContentReaders/Texture2DReader.cs
++++ b/src/Content/ContentReaders/Texture2DReader.cs
+@@ -197,6 +197,28 @@ namespace Microsoft.Xna.Framework.Content
+ 				}
+ 
+ 				int levelDataByteOffset = 0;
++				if (levelData == null && reader.BaseStream is CMNativeStream)
++				{
++					/* CM-VITA: upload straight from the native decompression buffer (no managed copy) */
++					CMNativeStream ns = (CMNativeStream) reader.BaseStream;
++					unsafe
++					{
++						byte* src = ns.Pointer + ns.Position;
++						if (	level == 0 &&
++							(surfaceFormat == SurfaceFormat.Dxt1 || surfaceFormat == SurfaceFormat.Dxt3 || surfaceFormat == SurfaceFormat.Dxt5) &&
++							Environment.GetEnvironmentVariable("CM_ALPHAMAP") != "0"	)
++						{
++							long cmA = System.Diagnostics.Stopwatch.GetTimestamp();
++							CMAlphaMap pre = ns.PrebuiltAlpha;
++							ns.PrebuiltAlpha = null;
++							texture.CMAlpha = (pre != null && pre.Width == width && pre.Height == height) ? pre : CMAlphaMap.Build(src, 0, levelDataSizeInBytes, width, height, surfaceFormat);
++							CMLoadStats.Alpha(cmA);
++						}
++						long cmU = System.Diagnostics.Stopwatch.GetTimestamp(); texture.SetDataPointerEXT(level, null, (IntPtr) src, levelDataSizeInBytes); CMLoadStats.Upload(cmU, width, height, level);
++					}
++					ns.Seek(levelDataSizeInBytes, SeekOrigin.Current);
++					continue;
++				}
+ 				if (levelData == null)
+ 				{
+ 					if (	reader.BaseStream is MemoryStream &&
+@@ -221,6 +243,19 @@ namespace Microsoft.Xna.Framework.Content
+ 						levelData = reader.ReadBytes(levelDataSizeInBytes);
+ 					}
+ 				}
++				if (	level == 0 &&
++					convertedFormat == surfaceFormat &&
++					(surfaceFormat == SurfaceFormat.Dxt1 || surfaceFormat == SurfaceFormat.Dxt3 || surfaceFormat == SurfaceFormat.Dxt5) &&
++					Environment.GetEnvironmentVariable("CM_ALPHAMAP") != "0"	)
++				{
++					unsafe
++					{
++						fixed (byte* ld = levelData)
++						{
++							texture.CMAlpha = CMAlphaMap.Build(ld, levelDataByteOffset, levelDataSizeInBytes, width, height, surfaceFormat);
++						}
++					}
++				}
+ 				texture.SetData(
+ 					level,
+ 					null,
+diff --git a/src/FNAPlatform/SDL3_FNAPlatform.cs b/src/FNAPlatform/SDL3_FNAPlatform.cs
+index fe4404f..7299ecf 100644
+--- a/src/FNAPlatform/SDL3_FNAPlatform.cs
++++ b/src/FNAPlatform/SDL3_FNAPlatform.cs
+@@ -898,6 +898,8 @@ namespace Microsoft.Xna.Framework
+ 			uint windowID = SDL.SDL_GetWindowID(game.Window.Handle);
+ 			SDL.SDL_Event evt;
+ 			char* charsBuffer = stackalloc char[32]; // SDL_TEXTINPUTEVENT_TEXT_SIZE
++			/* CM-VITA: gamepad state only changes when events are pumped; GetGamePadState caches per pump */
++			CM_pollGen += 1;
+ 			while (SDL.SDL_PollEvent(out evt))
+ 			{
+ 				// Keyboard
+@@ -1481,7 +1483,8 @@ namespace Microsoft.Xna.Framework
+ 					OSVersion.Equals("Linux") ||
+ 					OSVersion.Equals("FreeBSD") ||
+ 					OSVersion.Equals("OpenBSD") ||
+-					OSVersion.Equals("NetBSD")	)
++					OSVersion.Equals("NetBSD") ||
++					OSVersion.Equals("PlayStation Vita")	) /* CM-VITA: Mono host sets BaseDirectory to the data folder */
+ 				{
+ 					return AppDomain.CurrentDomain.BaseDirectory;
+ 				}
+@@ -1657,8 +1660,23 @@ namespace Microsoft.Xna.Framework
+ 			return Path.GetPathRoot(storageRoot);
+ 		}
+ 
++		/* CM-VITA: the host preloads the in-memory sound bank from launch (host.c, CM_PreloadTake) */
++		[System.Runtime.InteropServices.DllImport("FNA3D", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		private static extern IntPtr CM_PreloadTake(byte[] path, out UIntPtr size);
++
+ 		public static IntPtr ReadToPointer(string path, out IntPtr size)
+ 		{
++			try
++			{
++				UIntPtr preSize;
++				IntPtr pre = CM_PreloadTake(System.Text.Encoding.UTF8.GetBytes(path + "\0"), out preSize);
++				if (pre != IntPtr.Zero)
++				{
++					size = (IntPtr) preSize.ToPointer();
++					return pre;
++				}
++			}
++			catch (Exception) { }
+ 			UIntPtr resultSize;
+ 			IntPtr result = SDL.SDL_LoadFile(path, out resultSize);
+ 			size = (IntPtr) resultSize.ToPointer();
+@@ -1806,6 +1824,15 @@ namespace Microsoft.Xna.Framework
+ 			return INTERNAL_capabilities[index];
+ 		}
+ 
++		/* CM-VITA: one GetGamePadState makes ~27 SDL calls (each P/Invoke locks SDL's joystick mutex); the game
++		 * asks several times per frame. The state cannot change until the next event pump, so it is cached. */
++		private static int CM_pollGen = 1, CM_padBuilds, CM_padHits;
++		private static long CM_padTicks;
++		/* one entry per pad and dead-zone mode (the game asks with different modes in the same frame) */
++		private static readonly int[] CM_padGen = new int[GamePad.GAMEPAD_COUNT * 3];
++		private static readonly GamePadState[] CM_padState = new GamePadState[GamePad.GAMEPAD_COUNT * 3];
++		private static readonly IntPtr[] CM_padDev = new IntPtr[GamePad.GAMEPAD_COUNT * 3];
++
+ 		public static GamePadState GetGamePadState(int index, GamePadDeadZone deadZoneMode)
+ 		{
+ 			IntPtr device = INTERNAL_devices[index];
+@@ -1813,65 +1840,95 @@ namespace Microsoft.Xna.Framework
+ 			{
+ 				return new GamePadState();
+ 			}
++			int ci = index * 3 + ((int) deadZoneMode % 3);
++			if (CM_padGen[ci] == CM_pollGen && CM_padDev[ci] == device)
++			{
++				CM_padHits++;
++				return CM_padState[ci];
++			}
++			long cmT0 = System.Diagnostics.Stopwatch.GetTimestamp();
++			GamePadState cm_built = CM_GetGamePadStateUncached(index, device, deadZoneMode);
++			CM_padTicks += System.Diagnostics.Stopwatch.GetTimestamp() - cmT0;
++			if (++CM_padBuilds == 1200)
++			{
++				FNALoggerEXT.LogInfo(string.Format("GAMEPAD 1200 state reads took {0:F3} ms each; poll generation {1}, cache hits {2}",
++					CM_padTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / 1200, CM_pollGen, CM_padHits));
++				CM_padBuilds = 0; CM_padTicks = 0; CM_padHits = 0;
++			}
++			CM_padGen[ci] = CM_pollGen;
++			CM_padDev[ci] = device;
++			CM_padState[ci] = cm_built;
++			return cm_built;
++		}
++
++		/* CM-VITA: one native call for all buttons and axes (see SDL_CM_GetGamepadState in SDL) */
++		[System.Runtime.InteropServices.DllImport("SDL3", EntryPoint = "SDL_CM_GetGamepadState", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		private static extern byte CM_SDL_GetGamepadState(IntPtr gamepad, out uint buttons, short[] axes);
++		private static readonly short[] cmAxes = new short[6];
++
++		private static GamePadState CM_GetGamePadStateUncached(int index, IntPtr device, GamePadDeadZone deadZoneMode)
++		{
++			uint cmMask;
++			CM_SDL_GetGamepadState(device, out cmMask, cmAxes);
+ 
+ 			// Sticks
+ 			const float axisDivisor = 32767.0f;
+ 			Vector2 stickLeft = new Vector2(
+-				SDL.SDL_GetGamepadAxis(device, SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTX) / axisDivisor,
+-				SDL.SDL_GetGamepadAxis(device, SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTY) / -axisDivisor
++				cmAxes[(int) SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTX] / axisDivisor,
++				cmAxes[(int) SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTY] / -axisDivisor
+ 			);
+ 			Vector2 stickRight = new Vector2(
+-				SDL.SDL_GetGamepadAxis(device, SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTX) / axisDivisor,
+-				SDL.SDL_GetGamepadAxis(device, SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTY) / -axisDivisor
++				cmAxes[(int) SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTX] / axisDivisor,
++				cmAxes[(int) SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTY] / -axisDivisor
+ 			);
+ 
+ 			// Triggers
+-			float triggerLeft = SDL.SDL_GetGamepadAxis(device, SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / axisDivisor;
+-			float triggerRight = SDL.SDL_GetGamepadAxis(device, SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / axisDivisor;
++			float triggerLeft = cmAxes[(int) SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFT_TRIGGER] / axisDivisor;
++			float triggerRight = cmAxes[(int) SDL.SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] / axisDivisor;
+ 
+ 			// Buttons
+ 			Buttons gc_buttonState = (Buttons) 0;
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_SOUTH))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_SOUTH) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.A;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_EAST))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_EAST) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.B;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_WEST))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_WEST) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.X;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_NORTH))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_NORTH) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Y;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_BACK))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_BACK) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Back;
+ 			}
+-			if (INTERNAL_capabilities[index].HasBigButton && SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_MISC1))
++			if (INTERNAL_capabilities[index].HasBigButton && (((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_MISC1) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.BigButton;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_START))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_START) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Start;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_STICK))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_STICK) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.LeftStick;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_STICK))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_STICK) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.RightStick;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.LeftShoulder;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.RightShoulder;
+ 			}
+@@ -1881,49 +1938,49 @@ namespace Microsoft.Xna.Framework
+ 			ButtonState dpadDown = ButtonState.Released;
+ 			ButtonState dpadLeft = ButtonState.Released;
+ 			ButtonState dpadRight = ButtonState.Released;
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_UP))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_UP) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.DPadUp;
+ 				dpadUp = ButtonState.Pressed;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_DOWN))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_DOWN) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.DPadDown;
+ 				dpadDown = ButtonState.Pressed;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_LEFT))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_LEFT) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.DPadLeft;
+ 				dpadLeft = ButtonState.Pressed;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_DPAD_RIGHT) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.DPadRight;
+ 				dpadRight = ButtonState.Pressed;
+ 			}
+ 
+ 			// Extensions
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_MISC1))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_MISC1) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Misc1EXT;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Paddle1EXT;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_PADDLE1))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Paddle2EXT;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Paddle3EXT;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_PADDLE2))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.Paddle4EXT;
+ 			}
+-			if (SDL.SDL_GetGamepadButton(device, SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_TOUCHPAD))
++			if ((((cmMask >> (int) SDL.SDL_GamepadButton.SDL_GAMEPAD_BUTTON_TOUCHPAD) & 1u) != 0))
+ 			{
+ 				gc_buttonState |= Buttons.TouchPadEXT;
+ 			}
+@@ -1954,13 +2011,25 @@ namespace Microsoft.Xna.Framework
+ 				return false;
+ 			}
+ 
++			/* CM-VITA: the game sets vibration every frame; only pass changes on to SDL */
++			ushort cmL = (ushort) (MathHelper.Clamp(leftMotor, 0.0f, 1.0f) * 0xFFFF);
++			ushort cmR = (ushort) (MathHelper.Clamp(rightMotor, 0.0f, 1.0f) * 0xFFFF);
++			int cmV = (cmL << 16) | cmR;
++			if (CM_rumbleDev[index] == device && CM_rumble[index] == cmV)
++			{
++				return true;
++			}
++			CM_rumbleDev[index] = device;
++			CM_rumble[index] = cmV;
+ 			return SDL.SDL_RumbleGamepad(
+ 				device,
+-				(ushort) (MathHelper.Clamp(leftMotor, 0.0f, 1.0f) * 0xFFFF),
+-				(ushort) (MathHelper.Clamp(rightMotor, 0.0f, 1.0f) * 0xFFFF),
++				cmL,
++				cmR,
+ 				0
+ 			);
+ 		}
++		private static readonly int[] CM_rumble = new int[GamePad.GAMEPAD_COUNT];
++		private static readonly IntPtr[] CM_rumbleDev = new IntPtr[GamePad.GAMEPAD_COUNT];
+ 
+ 		public static bool SetGamePadTriggerVibration(int index, float leftTrigger, float rightTrigger)
+ 		{
+@@ -2179,7 +2248,13 @@ namespace Microsoft.Xna.Framework
+ 			 */
+ 			ushort vendor = SDL.SDL_GetJoystickVendor(thisJoystick);
+ 			ushort product = SDL.SDL_GetJoystickProduct(thisJoystick);
+-			if (vendor == 0x00 && product == 0x00)
++			if (OSVersion != null && OSVersion.Equals("PlayStation Vita"))
++			{
++				/* CM-VITA: report the Vita's own controls as a PlayStation pad (DualShock 4 id), so games that
++				 * pick button icons by controller show PlayStation icons instead of Xbox ones */
++				INTERNAL_guids[which] = "4c05c405";
++			}
++			else if (vendor == 0x00 && product == 0x00)
+ 			{
+ 				INTERNAL_guids[which] = "xinput";
+ 			}
+diff --git a/src/Game.cs b/src/Game.cs
+index 98cf862..00bf45d 100644
+--- a/src/Game.cs
++++ b/src/Game.cs
+@@ -396,7 +396,6 @@ namespace Microsoft.Xna.Framework
+ 				DoInitialize();
+ 				hasInitialized = true;
+ 			}
+-
+ 			BeginRun();
+ 			BeforeLoop();
+ 
+@@ -481,7 +480,9 @@ namespace Microsoft.Xna.Framework
+ 					stepCount += 1;
+ 
+ 					AssertNotDisposed();
++					CMStats.UpdateBegin();
+ 					Update(gameTime);
++					CMStats.UpdateEnd();
+ 				}
+ 
+ 				// Every update after the first accumulates lag
+@@ -525,7 +526,9 @@ namespace Microsoft.Xna.Framework
+ 				gameTime.TotalGameTime += gameTime.ElapsedGameTime;
+ 				accumulatedElapsedTime = TimeSpan.Zero;
+ 				AssertNotDisposed();
++				CMStats.UpdateBegin();
+ 				Update(gameTime);
++				CMStats.UpdateEnd();
+ 			}
+ 
+ 			// Draw unless the update suppressed it.
+@@ -541,8 +544,11 @@ namespace Microsoft.Xna.Framework
+ 				 */
+ 				if (BeginDraw())
+ 				{
++					CMStats.DrawBegin();
+ 					Draw(gameTime);
++					CMStats.DrawEnd();
+ 					EndDraw();
++					CMStats.Present();
+ 				}
+ 			}
+ 		}
+@@ -984,4 +990,73 @@ namespace Microsoft.Xna.Framework
+ 
+ 		#endregion
+ 	}
++
++	/* CM-VITA: per-frame CPU split (Update vs Draw vs present) and GC counts, logged every 2 s */
++	internal static class CMStats
++	{
++		static readonly bool on = Environment.GetEnvironmentVariable("CM_FRAME_STATS") == "1";
++		static long t0, upd, drw, pres, frames, updates, last, tEnd;
++		static int gc0, gc1, gc2;
++		static long Now() { return System.Diagnostics.Stopwatch.GetTimestamp(); }
++		public static void UpdateBegin() { if (on) t0 = Now(); }
++		public static void UpdateEnd() { if (on) { upd += Now() - t0; updates++; } }
++		public static void DrawBegin() { if (on) t0 = Now(); }
++		public static void DrawEnd() { if (on) { tEnd = Now(); drw += tEnd - t0; } }
++		public static void Present()
++		{
++			if (!on) return;
++			long n = Now();
++			pres += n - tEnd;
++			frames++;
++			if (last == 0) { last = n; return; }
++			double f = System.Diagnostics.Stopwatch.Frequency / 1000.0;
++			if ((n - last) / f < 2000) return;
++			int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
++			FNALoggerEXT.LogInfo(string.Format(
++				"FRAMESTATS {0} frames: update {1:F1} ms/frame ({2:F2} updates/frame), draw {3:F1} ms, present {4:F1} ms, wall {5:F1} ms, sprites {10}/frame | GC gen0 +{6} gen1 +{7} gen2 +{8}, heap {9} KiB",
++				frames, upd / f / frames, (double) updates / frames, drw / f / frames, pres / f / frames, (n - last) / f / frames,
++				g0 - gc0, g1 - gc1, g2 - gc2, GC.GetTotalMemory(false) / 1024, Graphics.SpriteBatch.CMSpriteCount / frames));
++			Graphics.SpriteBatch.CMSpriteCount = 0;
++			string prof = CMProf.Report(frames);
++			/* the log path truncates long lines: emit the report in pieces */
++			while (prof.Length > 0)
++			{
++				int cut = prof.Length <= 200 ? prof.Length : prof.LastIndexOf(' ', 200);
++				if (cut <= 0) cut = System.Math.Min(200, prof.Length);
++				FNALoggerEXT.LogInfo("PROFILE per frame (inclusive):" + prof.Substring(0, cut));
++				prof = prof.Substring(cut);
++			}
++			gc0 = g0; gc1 = g1; gc2 = g2;
++			upd = drw = pres = frames = updates = 0;
++			last = n;
++		}
++	}
++
++	/* CM-VITA: inclusive timings of game methods instrumented by the port's build (cmpatch --profile) */
++	public static class CMProf
++	{
++		public static string[] Names = new string[0];
++		static long[] acc = new long[0], start = new long[0];
++		static int[] calls = new int[0], depth = new int[0];
++		public static void Init(string[] names)
++		{
++			Names = names; acc = new long[names.Length]; start = new long[names.Length];
++			calls = new int[names.Length]; depth = new int[names.Length];
++		}
++		public static void Enter(int id) { if (depth[id]++ == 0) start[id] = System.Diagnostics.Stopwatch.GetTimestamp(); calls[id]++; }
++		public static void Exit(int id) { if (--depth[id] == 0) acc[id] += System.Diagnostics.Stopwatch.GetTimestamp() - start[id]; }
++		internal static string Report(long frames)
++		{
++			if (Names.Length == 0 || frames == 0) return "";
++			double f = System.Diagnostics.Stopwatch.Frequency / 1000.0;
++			var idx = new System.Collections.Generic.List<int>();
++			for (int i = 0; i < Names.Length; i++) if (calls[i] > 0) idx.Add(i);
++			idx.Sort((a, b) => acc[b].CompareTo(acc[a]));
++			if (idx.Count > 40) idx.RemoveRange(40, idx.Count - 40);
++			var sb = new System.Text.StringBuilder();
++			foreach (int i in idx) sb.AppendFormat(" {0} {1:F2}ms/{2}", Names[i], acc[i] / f / frames, calls[i] / frames);
++			System.Array.Clear(acc, 0, acc.Length); System.Array.Clear(calls, 0, calls.Length);
++			return sb.ToString();
++		}
++	}
+ }
+diff --git a/src/Graphics/CMAlphaMap.cs b/src/Graphics/CMAlphaMap.cs
+new file mode 100644
+index 0000000..abf283f
+--- /dev/null
++++ b/src/Graphics/CMAlphaMap.cs
+@@ -0,0 +1,230 @@
++/* CM-VITA: per-texture map of 4x4 DXT blocks that are fully opaque or fully transparent, built once when a DXT
++ * texture is loaded. SpriteBatch uses it to find sprites that are fully opaque (they can be drawn without
++ * blending, so the GPU's hidden-surface removal can skip what they cover) and to trim fully transparent margins
++ * off sprite quads (fewer pixels for the GPU to shade). Fill rate is what limits the Vita GPU in this game. */
++using System;
++using System.Collections.Generic;
++
++namespace Microsoft.Xna.Framework.Graphics
++{
++	internal sealed class CMAlphaMap
++	{
++		public const byte Mixed = 0, Opaque = 1, Transparent = 2;
++		readonly byte[] cls; /* 2 bits per block */
++		readonly int bw, bh;
++		public readonly int Width, Height;
++		readonly Dictionary<long, ulong> cache = new Dictionary<long, ulong>();
++
++		CMAlphaMap(int w, int h)
++		{
++			Width = w; Height = h;
++			bw = (w + 3) >> 2; bh = (h + 3) >> 2;
++			cls = new byte[(bw * bh + 3) >> 2];
++		}
++
++		byte Get(int bx, int by)
++		{
++			int i = by * bw + bx;
++			return (byte) ((cls[i >> 2] >> ((i & 3) << 1)) & 3);
++		}
++
++		void Set(int i, byte v)
++		{
++			cls[i >> 2] |= (byte) (v << ((i & 3) << 1));
++		}
++
++		public static unsafe CMAlphaMap Build(byte* d, int off, int len, int w, int h, SurfaceFormat fmt)
++		{
++			int bsz = fmt == SurfaceFormat.Dxt1 ? 8 : 16;
++			CMAlphaMap m = new CMAlphaMap(w, h);
++			int n = m.bw * m.bh;
++			if (len < n * bsz) return null;
++			for (int i = 0; i < n; i += 1)
++			{
++				int p = off + i * bsz;
++				byte c;
++				if (fmt == SurfaceFormat.Dxt1)
++				{
++					int c0 = d[p] | (d[p + 1] << 8), c1 = d[p + 2] | (d[p + 3] << 8);
++					if (c0 > c1) c = Opaque;
++					else
++					{
++						int n3 = 0;
++						for (int k = 0; k < 4; k += 1)
++						{
++							int b = d[p + 4 + k];
++							for (int j = 0; j < 4; j += 1) if (((b >> (j * 2)) & 3) == 3) n3 += 1;
++						}
++						c = n3 == 0 ? Opaque : n3 == 16 ? Transparent : Mixed;
++					}
++				}
++				else if (fmt == SurfaceFormat.Dxt3)
++				{
++					bool all0 = true, allF = true;
++					for (int k = 0; k < 8; k += 1)
++					{
++						if (d[p + k] != 0) all0 = false;
++						if (d[p + k] != 0xFF) allF = false;
++					}
++					c = allF ? Opaque : all0 ? Transparent : Mixed;
++				}
++				else
++				{
++					int a0 = d[p], a1 = d[p + 1];
++					/* which palette entries are exactly 255 / exactly 0, without dividing (the Vita CPU has no
++					 * hardware divide; the interpolated entry k is ((n - k) * a0 + k * a1) / n) */
++					int mO = 0, mT = 0;
++					if (a0 == 255) mO |= 1; else if (a0 == 0) mT |= 1;
++					if (a1 == 255) mO |= 2; else if (a1 == 0) mT |= 2;
++					if (a0 > a1)
++					{
++						/* 255 is impossible for k = 1..6 (a1 < a0 <= 255); 0 when the numerator is below 7 */
++						for (int k = 1; k < 7; k += 1) if ((7 - k) * a0 + k * a1 < 7) mT |= 1 << (k + 1);
++					}
++					else
++					{
++						for (int k = 1; k < 5; k += 1)
++						{
++							int num = (5 - k) * a0 + k * a1;
++							if (num >= 1275) mO |= 1 << (k + 1); else if (num < 5) mT |= 1 << (k + 1);
++						}
++						mT |= 1 << 6; mO |= 1 << 7;
++					}
++					ulong bits = 0;
++					for (int k = 0; k < 6; k += 1) bits |= ((ulong) d[p + 2 + k]) << (8 * k);
++					bool allO = mO != 0, allT = mT != 0;
++					if (allO || allT)
++					{
++						/* common case: one index for the whole block (all 0, all 1, all 6, all 7) */
++						if (bits == 0UL || bits == 0x249249249249UL || bits == 0xDB6DB6DB6DB6UL || bits == 0xFFFFFFFFFFFFUL)
++						{
++							int idx = (int) (bits & 7);
++							allO = (mO >> idx & 1) != 0; allT = (mT >> idx & 1) != 0;
++						}
++						else
++						{
++							for (int k = 0; k < 16 && (allO || allT); k += 1)
++							{
++								int idx = (int) ((bits >> (3 * k)) & 7);
++								if ((mO >> idx & 1) == 0) allO = false;
++								if ((mT >> idx & 1) == 0) allT = false;
++							}
++						}
++					}
++					c = allO ? Opaque : allT ? Transparent : Mixed;
++				}
++				if (c != Mixed) m.Set(i, c);
++			}
++			return m;
++		}
++
++		/* For a texel rect: bit 63 = fully opaque; bits 0..47 = trimmed rect (x0,y0,x1,y1 as 12-bit values, in
++		 * texels, clamped to the rect); bit 62 = fully transparent. */
++		public ulong Query(int x0, int y0, int x1, int y1)
++		{
++			if (x0 < 0) x0 = 0;
++			if (y0 < 0) y0 = 0;
++			if (x1 > Width) x1 = Width;
++			if (y1 > Height) y1 = Height;
++			if (x1 <= x0 || y1 <= y0 || Width > 4095 || Height > 4095) return 0;
++			long key = ((long) x0) | ((long) y0 << 16) | ((long) x1 << 32) | ((long) y1 << 48);
++			ulong r;
++			if (cache.TryGetValue(key, out r)) return r;
++			int bx0 = x0 >> 2, by0 = y0 >> 2, bx1 = (x1 - 1) >> 2, by1 = (y1 - 1) >> 2;
++			bool opaque = true;
++			int nOpaque = 0, nAll = 0;
++			int tx0 = int.MaxValue, ty0 = int.MaxValue, tx1 = -1, ty1 = -1;
++			for (int by = by0; by <= by1; by += 1)
++			{
++				for (int bx = bx0; bx <= bx1; bx += 1)
++				{
++					byte c = Get(bx, by);
++					nAll += 1;
++					if (c != Opaque) opaque = false; else nOpaque += 1;
++					if (c != Transparent)
++					{
++						if (bx < tx0) tx0 = bx;
++						if (bx > tx1) tx1 = bx;
++						if (by < ty0) ty0 = by;
++						if (by > ty1) ty1 = by;
++					}
++				}
++			}
++			if (tx1 < 0)
++			{
++				r = 1UL << 62;
++			}
++			else
++			{
++				int rx0 = Math.Max(x0, tx0 << 2), ry0 = Math.Max(y0, ty0 << 2);
++				int rx1 = Math.Min(x1, (tx1 + 1) << 2), ry1 = Math.Min(y1, (ty1 + 1) << 2);
++				r = ((ulong) rx0) | ((ulong) ry0 << 12) | ((ulong) rx1 << 24) | ((ulong) ry1 << 36) |
++					((ulong) (nOpaque * 4095 / nAll) << 48);
++				if (opaque) r |= 1UL << 63;
++			}
++			cache[key] = r;
++			return r;
++		}
++
++		readonly Dictionary<long, ulong> coreCache = new Dictionary<long, ulong>();
++		static int[] hist = new int[1024];
++		static int[] stk = new int[1025];
++
++		/* Largest axis-aligned rectangle of fully opaque blocks inside a texel rect, shrunk by one block on every
++		 * side (bilinear filtering, and textures stored at half resolution on the Vita, read texels next to the
++		 * edge). Returns x0 | y0 << 12 | x1 << 24 | y1 << 36 in texels, or 0. */
++		public ulong Core(int x0, int y0, int x1, int y1)
++		{
++			if (x0 < 0) x0 = 0;
++			if (y0 < 0) y0 = 0;
++			if (x1 > Width) x1 = Width;
++			if (y1 > Height) y1 = Height;
++			if (x1 - x0 < 16 || y1 - y0 < 16 || Width > 4095 || Height > 4095) return 0;
++			long key = ((long) x0) | ((long) y0 << 16) | ((long) x1 << 32) | ((long) y1 << 48);
++			ulong r;
++			if (coreCache.TryGetValue(key, out r)) return r;
++			/* only blocks entirely inside the rect */
++			int bx0 = (x0 + 3) >> 2, by0 = (y0 + 3) >> 2, bx1 = (x1 >> 2) - 1, by1 = (y1 >> 2) - 1;
++			int cols = bx1 - bx0 + 1;
++			r = 0;
++			if (cols >= 3 && by1 - by0 >= 2 && cols < hist.Length)
++			{
++				for (int c = 0; c < cols; c += 1) hist[c] = 0;
++				long best = 0; int bl = 0, bt = 0, br = 0, bb = 0;
++				for (int by = by0; by <= by1; by += 1)
++				{
++					for (int c = 0; c < cols; c += 1)
++					{
++						hist[c] = Get(bx0 + c, by) == Opaque ? hist[c] + 1 : 0;
++					}
++					/* largest rectangle in histogram */
++					int sp = 0;
++					for (int c = 0; c <= cols; c += 1)
++					{
++						int h = c < cols ? hist[c] : 0;
++						while (sp > 0 && hist[stk[sp - 1]] >= h)
++						{
++							int top = stk[--sp];
++							int height = hist[top];
++							int left = sp > 0 ? stk[sp - 1] + 1 : 0;
++							long area = (long) height * (c - left);
++							if (area > best)
++							{
++								best = area; bl = left; br = c - 1; bb = by; bt = by - height + 1;
++							}
++						}
++						if (c < cols) stk[sp++] = c;
++					}
++				}
++				/* shrink by one block on each side */
++				int cl = bx0 + bl + 1, cr = bx0 + br - 1, ct = bt + 1, cb = bb - 1;
++				if (best > 0 && cr >= cl && cb >= ct)
++				{
++					r = ((ulong) (cl << 2)) | ((ulong) (ct << 2) << 12) | ((ulong) ((cr + 1) << 2) << 24) | ((ulong) ((cb + 1) << 2) << 36);
++				}
++			}
++			coreCache[key] = r;
++			return r;
++		}
++	}
++}
+diff --git a/src/Graphics/GraphicsDevice.cs b/src/Graphics/GraphicsDevice.cs
+index afdb9ed..4f177b6 100644
+--- a/src/Graphics/GraphicsDevice.cs
++++ b/src/Graphics/GraphicsDevice.cs
+@@ -772,6 +772,39 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			{
+ 				throw new ObjectDisposedException(GetType().Name);
+ 			}
++			SpriteBatch.CM_CensusTick();
++			if (++CM_benchFrame == 300 && Environment.GetEnvironmentVariable("CM_PINVOKE_BENCH") == "1")
++			{
++				/* CM-VITA: cost of one native call through each kind of import */
++				System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
++				ulong acc = 0;
++				for (int i = 0; i < 2000; i += 1) acc += SDL3.SDL.SDL_GetTicks();
++				double a = sw.Elapsed.TotalMilliseconds * 1000.0 / 2000;
++				sw.Restart();
++				int acc2 = 0;
++				for (int i = 0; i < 2000; i += 1) acc2 += FNA3D.FNA3D_SupportsNoOverwrite(GLDevice);
++				double b = sw.Elapsed.TotalMilliseconds * 1000.0 / 2000;
++				sw.Restart();
++				for (int i = 0; i < 2000; i += 1) acc += (ulong) System.Diagnostics.Stopwatch.GetTimestamp();
++				double c = sw.Elapsed.TotalMilliseconds * 1000.0 / 2000;
++				FNALoggerEXT.LogInfo(string.Format("PINVOKE per call: SDL_GetTicks (LibraryImport) {0:F2} us, FNA3D_SupportsNoOverwrite (DllImport) {1:F2} us, Stopwatch.GetTimestamp {2:F2} us ({3})", a, b, c, acc + (ulong) acc2));
++			}
++
++			CM_rtGen += 1;
++			if ((SpriteBatch.CM_coresOn || SpriteBatch.CM_glowOn) && ++CM_coreFrames == 600)
++			{
++				FNALoggerEXT.LogInfo(string.Format(
++					"HALF-GLOWS per frame: {0:F1} batches, {1:F0} kpx of glows drawn at half size, {2:F0} kpx composited",
++					SpriteBatch.CM_glowStatGroups / 600.0, SpriteBatch.CM_glowStatArea / 600000.0, SpriteBatch.CM_glowStatComposite / 600000.0
++				));
++				SpriteBatch.CM_glowStatGroups = 0; SpriteBatch.CM_glowStatArea = 0; SpriteBatch.CM_glowStatComposite = 0;
++				FNALoggerEXT.LogInfo(string.Format(
++					"OPAQUE-CORES per frame: {0:F1} cores in {1:F1} batches, {2:F0} kpx drawn without blending",
++					SpriteBatch.CM_coreStatCores / 600.0, SpriteBatch.CM_coreStatFlushes / 600.0, SpriteBatch.CM_coreStatArea / 600000.0
++				));
++				SpriteBatch.CM_coreStatCores = 0; SpriteBatch.CM_coreStatFlushes = 0; SpriteBatch.CM_coreStatArea = 0;
++				CM_coreFrames = 0;
++			}
+ 			if (renderTargetCount > 0)
+ 			{
+ 				throw new InvalidOperationException("Cannot call Present when a render target is active.");
+@@ -1111,6 +1144,15 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 		}
+ 
++		/* CM-VITA: bumped once per frame. The opaque-core depth values only ever decrease within a frame, so a
++		 * render target that is re-bound without a new GPU scene (depth not cleared) still works. */
++		internal static int CM_rtGen;
++		/* CM-VITA: set while SpriteBatch re-binds the target it temporarily left (half-size glows), which must
++		 * keep its contents even when it was created with DiscardContents */
++		internal bool CM_noDiscardClear;
++		private static int CM_benchFrame;
++		private static int CM_coreFrames;
++
+ 		public void SetRenderTargets(params RenderTargetBinding[] renderTargets)
+ 		{
+ 			if (IsDisposed)
+@@ -1253,7 +1295,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 
+ 			// Clear target if requested
+-			if (clearTarget == RenderTargetUsage.DiscardContents)
++			if (clearTarget == RenderTargetUsage.DiscardContents && !CM_noDiscardClear)
+ 			{
+ 				Clear(
+ 					ClearOptions.Target | ClearOptions.DepthBuffer | ClearOptions.Stencil,
+diff --git a/src/Graphics/RenderTarget2D.cs b/src/Graphics/RenderTarget2D.cs
+index b23e643..189007f 100644
+--- a/src/Graphics/RenderTarget2D.cs
++++ b/src/Graphics/RenderTarget2D.cs
+@@ -86,6 +86,8 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#region Public Constructors
+ 
++		private static int CM_rtLogged;
++
+ 		public RenderTarget2D(
+ 			GraphicsDevice graphicsDevice,
+ 			int width,
+@@ -138,6 +140,12 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			preferredFormat
+ 		) {
+ 			DepthStencilFormat = preferredDepthFormat;
++			if (CM_rtLogged < 48)
++			{
++				/* CM-VITA: record every render target's size, to confirm nothing renders above the screen size */
++				CM_rtLogged++;
++				FNALoggerEXT.LogInfo("CM-VITA render target " + width + "x" + height + " " + preferredFormat + (preferredDepthFormat != DepthFormat.None ? " +" + preferredDepthFormat : "") + " (backbuffer " + graphicsDevice.PresentationParameters.BackBufferWidth + "x" + graphicsDevice.PresentationParameters.BackBufferHeight + ")");
++			}
+ 			MultiSampleCount = FNA3D.FNA3D_GetMaxMultiSampleCount(
+ 				graphicsDevice.GLDevice,
+ 				Format,
+diff --git a/src/Graphics/SpriteBatch.cs b/src/Graphics/SpriteBatch.cs
+index b60a0f4..7a28c58 100644
+--- a/src/Graphics/SpriteBatch.cs
++++ b/src/Graphics/SpriteBatch.cs
+@@ -95,7 +95,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 		private SpriteInfo[] spriteInfos;
+ 		private IntPtr[] sortedSpriteInfos; // SpriteInfo*[]
+ 		private VertexPositionColorTexture4[] vertexInfo;
+-		private Texture2D[] textureInfo;
++		/* CM-VITA: a struct wrapper, so storing a texture is a plain store; a Texture2D[] store goes through
++		 * Mono's covariant array-store type check (an out-of-line helper, ~3% of the game thread) */
++		private struct CMTexRef { public Texture2D T; }
++		private CMTexRef[] textureInfo;
+ 
+ 		// Default SpriteBatch Effect
+ 		private Effect spriteEffect;
+@@ -155,7 +158,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			base.graphicsDevice = graphicsDevice;
+ 
+ 			vertexInfo = new VertexPositionColorTexture4[MAX_SPRITES];
+-			textureInfo = new Texture2D[MAX_SPRITES];
++			textureInfo = new CMTexRef[MAX_SPRITES];
+ 			spriteInfos = new SpriteInfo[MAX_SPRITES];
+ 			sortedSpriteInfos = new IntPtr[MAX_SPRITES];
+ 			vertexBuffer = new DynamicVertexBuffer(
+@@ -205,6 +208,9 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#region Public Begin Methods
+ 
++		/* CM-VITA: scale applied to the transform of every Begin while it is not 1 (set and reset by patched game code) */
++		public static float CMDrawScale = 1f;
++
+ 		public void Begin()
+ 		{
+ 			Begin(
+@@ -294,6 +300,11 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			customEffect = effect;
+ 			this.transformMatrix = transformMatrix;
++			/* CM-VITA: lets a port patch draw a full-screen pass into a smaller target (see cmpatch motionblur-half) */
++			if (CMDrawScale != 1f)
++			{
++				this.transformMatrix = transformMatrix * Matrix.CreateScale(CMDrawScale, CMDrawScale, 1f);
++			}
+ 
+ 			if (sortMode == SpriteSortMode.Immediate)
+ 			{
+@@ -1087,6 +1098,30 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#region Private Methods
+ 
++		internal static int CMSpriteCount; /* CM-VITA frame stats */
++
++		/* CM-VITA: some of the game's screens (HUD, logos, results) are laid out for 1280x720 with
++		 * fixed-size art. While the UI scale is set, every sprite's position and size are multiplied by
++		 * (sx, sy), so a layout made for 1280x720 fits the real screen. Set and cleared by the patched game. */
++		private static bool CM_overlay, CM_overlayLogged;
++		private static float CM_overlaySX = 1f, CM_overlaySY = 1f;
++		public static void SetUIScaleEXT(float sx, float sy)
++		{
++			CM_overlay = sx != 1f || sy != 1f;
++			if (CM_overlay && !CM_overlayLogged)
++			{
++				CM_overlayLogged = true;
++				FNALoggerEXT.LogInfo("CM-VITA UI scale " + sx + " x " + sy + " (1280x720 layouts shrunk to the screen)");
++			}
++			CM_overlaySX = sx;
++			CM_overlaySY = sy;
++		}
++		public static void ClearUIScaleEXT()
++		{
++			CM_overlay = false;
++			CM_overlaySX = CM_overlaySY = 1f;
++		}
++
+ 		private unsafe void PushSprite(
+ 			Texture2D texture,
+ 			float sourceX,
+@@ -1105,6 +1140,16 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			float depth,
+ 			int effects
+ 		) {
++			CMSpriteCount++;
++			if (CM_overlay)
++			{
++				/* CM-VITA: UI drawn in a virtual 1280x720 space (see SetUIScaleEXT) */
++				destinationX *= CM_overlaySX;
++				destinationY *= CM_overlaySY;
++				destinationW *= CM_overlaySX;
++				destinationH *= CM_overlaySY;
++			}
++			if (CM_sumFrames > 0) CM_SumSprite(texture, sourceX, sourceY, sourceW, sourceH, destinationW, destinationH, color);
+ 			if (numSprites >= vertexInfo.Length)
+ 			{
+ 				if (vertexInfo.Length >= MAX_ARRAYSIZE)
+@@ -1205,8 +1250,13 @@ namespace Microsoft.Xna.Framework.Graphics
+ 					);
+ 				}
+ 
+-				textureInfo[numSprites] = texture;
++				textureInfo[numSprites].T = texture;
+ 				numSprites += 1;
++				if (CM_coresOn)
++				{
++					CM_TryCore(texture, sourceX, sourceY, sourceW, sourceH, destinationX, destinationY, destinationW, destinationH,
++						color, originX, originY, rotationSin, rotationCos, depth, effects);
++				}
+ 			}
+ 			else
+ 			{
+@@ -1230,20 +1280,35 @@ namespace Microsoft.Xna.Framework.Graphics
+ 					spriteInfo->effects = effects;
+ 				}
+ 
+-				textureInfo[numSprites] = texture;
++				textureInfo[numSprites].T = texture;
+ 				numSprites += 1;
+ 			}
+ 		}
+ 
+ 		private unsafe void FlushBatch()
++		{
++			if (CM_glowOn && numSprites > 0 && CM_TryGlowFlush())
++			{
++				return;
++			}
++			FlushBatchCore();
++		}
++
++		private unsafe void FlushBatchCore()
+ 		{
+ 			PrepRenderState();
+ 
+ 			if (numSprites == 0)
+ 			{
+ 				// Nothing to do.
++				CM_coreCount = 0;
+ 				return;
+ 			}
++			bool cmDepth = false;
++			if (CM_coreCount > 0)
++			{
++				cmDepth = CM_DrawCores();
++			}
+ 
+ 			if (sortMode != SpriteSortMode.Deferred)
+ 			{
+@@ -1306,17 +1371,19 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			int baseOff = UpdateVertexBuffer(arrayOffset, batchSize);
+ 			int offset = 0;
+ 
+-			Texture2D curTexture = textureInfo[arrayOffset];
++			Texture2D curTexture = textureInfo[arrayOffset].T;
+ 			for (int i = 1; i < batchSize; i += 1)
+ 			{
+-				Texture2D tex = textureInfo[arrayOffset + i];
++				Texture2D tex = textureInfo[arrayOffset + i].T;
+ 				if (tex != curTexture)
+ 				{
++					if (CM_censusLeft > 0) CM_Census(curTexture, arrayOffset + offset, i - offset);
+ 					DrawPrimitives(curTexture, baseOff + offset, i - offset);
+ 					curTexture = tex;
+ 					offset = i;
+ 				}
+ 			}
++			if (CM_censusLeft > 0) CM_Census(curTexture, arrayOffset + offset, batchSize - offset);
+ 			DrawPrimitives(curTexture, baseOff + offset, batchSize - offset);
+ 
+ 			if (numSprites > MAX_SPRITES)
+@@ -1326,6 +1393,456 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				goto nextbatch;
+ 			}
+ 			numSprites = 0;
++			if (cmDepth)
++			{
++				GraphicsDevice.DepthStencilState = depthStencilState;
++			}
++		}
++
++		/* CM-VITA: half-resolution glows (CM_HALF_GLOWS=1). Light glows (textures gfx/glow*) are large, soft and
++		 * blended, ~38% of all pixels the GPU draws in a frame. A batch made only of glow sprites is drawn into a
++		 * half-size render target instead (a quarter of the pixels), then that region is blended back onto the
++		 * main target in one quad at the same point in the draw order, so layering is unchanged. Additive batches
++		 * composite additively; alpha-blended ones are accumulated premultiplied and composited with "over",
++		 * which gives the same result as drawing them one by one. Only the glows get softer (half resolution). */
++		internal static bool CM_glowOn = Environment.GetEnvironmentVariable("CM_HALF_GLOWS") == "1";
++		internal static int CM_glowStatGroups;
++		internal static double CM_glowStatArea, CM_glowStatComposite;
++		private static RenderTarget2D CM_glowRT;
++		private static SpriteBatch CM_glowComposite;
++		private static readonly BlendState CM_bsNonPremulToPremul = new BlendState
++		{
++			ColorSourceBlend = Blend.SourceAlpha,
++			ColorDestinationBlend = Blend.InverseSourceAlpha,
++			AlphaSourceBlend = Blend.One,
++			AlphaDestinationBlend = Blend.InverseSourceAlpha
++		};
++
++		private unsafe bool CM_TryGlowFlush()
++		{
++			if (sortMode != SpriteSortMode.Deferred || customEffect != null || numSprites > MAX_SPRITES || this == CM_glowComposite)
++			{
++				return false;
++			}
++			BlendState b = blendState ?? BlendState.AlphaBlend;
++			bool additive;
++			BlendState drawBlend;
++			if (b == BlendState.Additive || (b.ColorSourceBlend == Blend.SourceAlpha && b.ColorDestinationBlend == Blend.One && b.ColorBlendFunction == BlendFunction.Add))
++			{
++				additive = true; drawBlend = b;
++			}
++			else if (b == BlendState.NonPremultiplied)
++			{
++				additive = false; drawBlend = CM_bsNonPremulToPremul;
++			}
++			else if (b == BlendState.AlphaBlend)
++			{
++				additive = false; drawBlend = b;
++			}
++			else
++			{
++				return false;
++			}
++			for (int i = 0; i < numSprites; i += 1)
++			{
++				string n = textureInfo[i].T.Name;
++				if (n == null || !n.StartsWith("gfx/glow", StringComparison.Ordinal))
++				{
++					return false;
++				}
++			}
++			RenderTargetBinding[] rts = GraphicsDevice.GetRenderTargets();
++			if (rts.Length != 1)
++			{
++				return false;
++			}
++			RenderTarget2D main = rts[0].RenderTarget as RenderTarget2D;
++			if (main == null || main.Width < 64 || main.Height < 64)
++			{
++				return false;
++			}
++			/* screen-space bounds of the batch */
++			float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
++			double area = 0;
++			Matrix t = transformMatrix;
++			fixed (VertexPositionColorTexture4* v = &vertexInfo[0])
++			{
++				for (int i = 0; i < numSprites; i += 1)
++				{
++					VertexPositionColorTexture4* q = &v[i];
++					Vector3* p = &q->Position0;
++					for (int k = 0; k < 4; k += 1)
++					{
++						Vector3 pk = k == 0 ? q->Position0 : k == 1 ? q->Position1 : k == 2 ? q->Position2 : q->Position3;
++						float x = pk.X * t.M11 + pk.Y * t.M21 + t.M41;
++						float y = pk.X * t.M12 + pk.Y * t.M22 + t.M42;
++						if (x < minX) minX = x;
++						if (x > maxX) maxX = x;
++						if (y < minY) minY = y;
++						if (y > maxY) maxY = y;
++					}
++					float ax = q->Position1.X - q->Position0.X, ay = q->Position1.Y - q->Position0.Y;
++					float bx = q->Position2.X - q->Position0.X, by = q->Position2.Y - q->Position0.Y;
++					area += Math.Abs(ax * by - ay * bx);
++				}
++			}
++			area *= Math.Abs(t.M11 * t.M22 - t.M12 * t.M21);
++			int x0 = Math.Max(0, ((int) Math.Floor(minX) - 2) & ~1), y0 = Math.Max(0, ((int) Math.Floor(minY) - 2) & ~1);
++			int x1 = Math.Min(main.Width, ((int) Math.Ceiling(maxX) + 3) & ~1), y1 = Math.Min(main.Height, ((int) Math.Ceiling(maxY) + 3) & ~1);
++			if (x1 <= x0 || y1 <= y0 || float.IsNaN(minX))
++			{
++				numSprites = 0;
++				return true; /* entirely off-target: nothing to draw */
++			}
++			double box = (double) (x1 - x0) * (y1 - y0);
++			/* worth it only when the batch covers much more than the composite quad costs */
++			if (area < 1.6 * box || area < 200000)
++			{
++				return false;
++			}
++			int gw = main.Width / 2, gh = main.Height / 2;
++			if (CM_glowRT == null || CM_glowRT.IsDisposed || CM_glowRT.Width != gw || CM_glowRT.Height != gh)
++			{
++				if (CM_glowRT != null) CM_glowRT.Dispose();
++				CM_glowRT = new RenderTarget2D(GraphicsDevice, gw, gh, false, SurfaceFormat.Color, DepthFormat.None, 0, RenderTargetUsage.PreserveContents);
++				CM_glowComposite = new SpriteBatch(GraphicsDevice);
++			}
++
++			Viewport savedViewport = GraphicsDevice.Viewport;
++			GraphicsDevice.SetRenderTarget(CM_glowRT);
++			GraphicsDevice.Clear(Color.Transparent);
++			Matrix savedTransform = transformMatrix;
++			BlendState savedBlend = blendState;
++			transformMatrix = savedTransform * Matrix.CreateScale(0.5f, 0.5f, 1.0f);
++			blendState = drawBlend;
++			FlushBatchCore();
++			transformMatrix = savedTransform;
++			blendState = savedBlend;
++
++			GraphicsDevice.CM_noDiscardClear = true;
++			GraphicsDevice.SetRenderTargets(rts);
++			GraphicsDevice.CM_noDiscardClear = false;
++			GraphicsDevice.Viewport = savedViewport;
++			CM_glowComposite.Begin(
++				SpriteSortMode.Deferred,
++				additive ? BlendState.Additive : BlendState.AlphaBlend,
++				SamplerState.LinearClamp,
++				DepthStencilState.None,
++				RasterizerState.CullNone
++			);
++			CM_glowComposite.Draw(
++				CM_glowRT,
++				new Rectangle(x0, y0, x1 - x0, y1 - y0),
++				new Rectangle(x0 / 2, y0 / 2, (x1 - x0) / 2, (y1 - y0) / 2),
++				Color.White
++			);
++			CM_glowComposite.End();
++			/* leave the device in this batch's state, as a normal flush would */
++			GraphicsDevice.BlendState = blendState;
++			GraphicsDevice.SamplerStates[0] = samplerState;
++			GraphicsDevice.DepthStencilState = depthStencilState;
++			GraphicsDevice.RasterizerState = rasterizerState;
++			CM_glowStatGroups += 1;
++			CM_glowStatArea += area;
++			CM_glowStatComposite += box;
++			return true;
++		}
++
++		/* CM-VITA: opaque cores (CM_OPAQUE_CORES=1). Blending costs the Vita GPU ~6x more per pixel than an
++		 * opaque write (measured: one full-screen layer 0.85 ms blended, 0.13 ms opaque). Many large sprites
++		 * (building fronts, backgrounds) are opaque inside and only blend at their edges. For each such sprite the
++		 * largest fully opaque rectangle of its texture (from CMAlphaMap) is drawn first, without blending, writing
++		 * a depth value that encodes the sprite's place in the draw order. The batch is then drawn as usual with a
++		 * depth test, so the blended pixels of the sprite itself (and of earlier sprites of the batch) hidden under
++		 * a core are rejected before shading. Later sprites have nearer depth values and pass. The depth buffer is
++		 * the GPU's on-chip one (no memory traffic), cleared at every render-target switch. */
++		internal static bool CM_coresOn = Environment.GetEnvironmentVariable("CM_OPAQUE_CORES") == "1";
++		private static bool CM_coresFx = Environment.GetEnvironmentVariable("CM_OPAQUE_CORES_FX") == "1";
++		internal static int CM_coreStatCores, CM_coreStatFlushes;
++		internal static double CM_coreStatArea;
++		private VertexPositionColorTexture4[] CM_coreInfo;
++		private Texture2D[] CM_coreTex;
++		private int[] CM_coreParent;
++		private int CM_coreCount;
++		private static int CM_zCounter, CM_zGen = -1;
++		private const float CM_zStep = 1.0f / 262144.0f;
++		private static readonly DepthStencilState CM_dsCore = new DepthStencilState
++		{
++			DepthBufferEnable = true,
++			DepthBufferWriteEnable = true,
++			DepthBufferFunction = CompareFunction.LessEqual
++		};
++		private static readonly DepthStencilState CM_dsTest = new DepthStencilState
++		{
++			DepthBufferEnable = true,
++			DepthBufferWriteEnable = false,
++			DepthBufferFunction = CompareFunction.Less
++		};
++
++		private unsafe void CM_TryCore(
++			Texture2D texture, float sourceX, float sourceY, float sourceW, float sourceH,
++			float destinationX, float destinationY, float destinationW, float destinationH,
++			Color color, float originX, float originY, float rotationSin, float rotationCos, float depth, int effects
++		) {
++			CMAlphaMap m = texture.CMAlpha;
++			if (	m == null || (customEffect != null && (!CM_coresFx || !CM_EffectKeepsOpaque(customEffect))) || color.A != 255 ||
++				sourceW <= 0 || sourceH <= 0 || transformMatrix.M33 <= 0 ||
++				(blendState != BlendState.AlphaBlend && blendState != BlendState.NonPremultiplied) ||
++				(depthStencilState != DepthStencilState.None)	)
++			{
++				return;
++			}
++			float det = Math.Abs(transformMatrix.M11 * transformMatrix.M22 - transformMatrix.M12 * transformMatrix.M21);
++			float area = Math.Abs(destinationW * destinationH) * det;
++			if (!(area >= 4096) || float.IsInfinity(area))
++			{
++				return;
++			}
++			int tw = texture.Width, th = texture.Height;
++			int x0 = (int) (sourceX * tw + 0.5f), y0 = (int) (sourceY * th + 0.5f);
++			int x1 = (int) ((sourceX + sourceW) * tw + 0.5f), y1 = (int) ((sourceY + sourceH) * th + 0.5f);
++			ulong q = m.Core(x0, y0, x1, y1);
++			if (q == 0)
++			{
++				return;
++			}
++			int cx0 = (int) (q & 0xFFF), cy0 = (int) ((q >> 12) & 0xFFF), cx1 = (int) ((q >> 24) & 0xFFF), cy1 = (int) ((q >> 36) & 0xFFF);
++			float fx0 = (cx0 - x0) / (float) (x1 - x0), fx1 = (cx1 - x0) / (float) (x1 - x0);
++			float fy0 = (cy0 - y0) / (float) (y1 - y0), fy1 = (cy1 - y0) / (float) (y1 - y0);
++			float fw = fx1 - fx0, fh = fy1 - fy0;
++			if (fw <= 0 || fh <= 0 || fw * fh * area < 2048)
++			{
++				return;
++			}
++			if (CM_coreInfo == null)
++			{
++				CM_coreInfo = new VertexPositionColorTexture4[MAX_SPRITES];
++				CM_coreTex = new Texture2D[MAX_SPRITES];
++				CM_coreParent = new int[MAX_SPRITES];
++			}
++			if (CM_coreCount >= MAX_SPRITES || numSprites > MAX_SPRITES)
++			{
++				return;
++			}
++			float qx0 = (effects & 1) != 0 ? 1.0f - fx1 : fx0;
++			float qy0 = (effects & 2) != 0 ? 1.0f - fy1 : fy0;
++			fixed (VertexPositionColorTexture4* core = &CM_coreInfo[CM_coreCount])
++			{
++				GenerateVertexInfo(
++					core,
++					sourceX + fx0 * sourceW,
++					sourceY + fy0 * sourceH,
++					fw * sourceW,
++					fh * sourceH,
++					destinationX,
++					destinationY,
++					destinationW * fw,
++					destinationH * fh,
++					color,
++					(originX - qx0) / fw,
++					(originY - qy0) / fh,
++					rotationSin,
++					rotationCos,
++					depth,
++					effects
++				);
++			}
++			CM_coreTex[CM_coreCount] = texture;
++			CM_coreParent[CM_coreCount] = numSprites - 1;
++			CM_coreCount += 1;
++			CM_coreStatCores += 1;
++			CM_coreStatArea += fw * fh * area;
++		}
++
++		/* The game's map tint effect (parameters r, g, b, a, tint) outputs rgb = lerp(texel, (r,g,b), tint) and
++		 * alpha = texel alpha * a, without the vertex colour. With a == 1 an opaque texel stays opaque. */
++		private static bool CM_EffectKeepsOpaque(Effect e)
++		{
++			EffectParameterCollection p = e.Parameters;
++			if (p.Count != 5) return false;
++			EffectParameter a = p["a"];
++			if (a == null || p["tint"] == null || p["r"] == null || p["g"] == null || p["b"] == null) return false;
++			return a.GetValueSingle() == 1.0f;
++		}
++
++		/* Assigns draw-order depth to the batch, draws the cores, and leaves the device in depth-test mode for the
++		 * normal pass. Returns false (and draws nothing) when it cannot. */
++		private unsafe bool CM_DrawCores()
++		{
++			int count = CM_coreCount;
++			CM_coreCount = 0;
++			if (sortMode != SpriteSortMode.Deferred || numSprites > MAX_SPRITES)
++			{
++				return false;
++			}
++			if (GraphicsDevice.CM_rtGen != CM_zGen)
++			{
++				CM_zGen = GraphicsDevice.CM_rtGen;
++				CM_zCounter = 0;
++			}
++			if (CM_zCounter + numSprites + 2 > 200000)
++			{
++				return false;
++			}
++			fixed (VertexPositionColorTexture4* v = &vertexInfo[0])
++			{
++				for (int i = 0; i < numSprites; i += 1)
++				{
++					float z = 1.0f - (CM_zCounter + i + 1) * CM_zStep;
++					v[i].Position0.Z = z; v[i].Position1.Z = z; v[i].Position2.Z = z; v[i].Position3.Z = z;
++				}
++			}
++			fixed (VertexPositionColorTexture4* c = &CM_coreInfo[0])
++			{
++				for (int i = 0; i < count; i += 1)
++				{
++					float z = 1.0f - (CM_zCounter + CM_coreParent[i] + 1) * CM_zStep;
++					c[i].Position0.Z = z; c[i].Position1.Z = z; c[i].Position2.Z = z; c[i].Position3.Z = z;
++				}
++			}
++			CM_zCounter += numSprites;
++
++			/* upload the cores */
++			int offset;
++			SetDataOptions options;
++			if ((bufferOffset + count) > MAX_SPRITES || !supportsNoOverwrite)
++			{
++				offset = 0;
++				options = SetDataOptions.Discard;
++			}
++			else
++			{
++				offset = bufferOffset;
++				options = SetDataOptions.NoOverwrite;
++			}
++			fixed (VertexPositionColorTexture4* p = &CM_coreInfo[0])
++			{
++				vertexBuffer.SetDataPointerEXT(
++					offset * VertexPositionColorTexture4.RealStride,
++					(IntPtr) p,
++					count * VertexPositionColorTexture4.RealStride,
++					options
++				);
++			}
++			bufferOffset = offset + count;
++
++			GraphicsDevice.BlendState = BlendState.Opaque;
++			GraphicsDevice.DepthStencilState = CM_dsCore;
++			int run = 0;
++			for (int i = 1; i <= count; i += 1)
++			{
++				if (i == count || CM_coreTex[i] != CM_coreTex[run])
++				{
++					DrawPrimitives(CM_coreTex[run], offset + run, i - run);
++					run = i;
++				}
++			}
++			for (int i = 0; i < count; i += 1) CM_coreTex[i] = null;
++			GraphicsDevice.BlendState = blendState;
++			GraphicsDevice.DepthStencilState = CM_dsTest;
++			CM_coreStatFlushes += 1;
++			return true;
++		}
++
++		/* CM-VITA census summary: per texture, over 30 frames: area drawn, area of sprites that are fully opaque
++		 * (blending could be off), and area that trimming transparent margins would remove. */
++		private static int CM_sumFrames;
++		private static Dictionary<string, double[]> CM_sum = new Dictionary<string, double[]>();
++		private void CM_SumSprite(Texture2D tex, float sx, float sy, float sw, float sh, float dw, float dh, Color color)
++		{
++			float det = Math.Abs(transformMatrix.M11 * transformMatrix.M22 - transformMatrix.M12 * transformMatrix.M21);
++			double area = Math.Abs((double) dw * dh) * det;
++			RenderTargetBinding[] rts = GraphicsDevice.GetRenderTargets();
++			BlendState b = blendState ?? BlendState.AlphaBlend;
++			string key = (rts.Length > 0 ? "rt " : "bb ") + (tex.Name ?? (tex.Width + "x" + tex.Height)) + " " +
++				(b == BlendState.AlphaBlend ? "alpha" : b == BlendState.Additive ? "add" : b == BlendState.Opaque ? "opaque" : b == BlendState.NonPremultiplied ? "nonpremul" : "custom") +
++				(customEffect != null ? " fx" : "");
++			double[] a;
++			if (!CM_sum.TryGetValue(key, out a)) { a = new double[5]; CM_sum[key] = a; }
++			a[0] += area;
++			a[4] += 1;
++			CMAlphaMap m = tex.CMAlpha;
++			if (m == null || sw <= 0 || sh <= 0) return;
++			int x0 = (int) Math.Round(sx * tex.Width), y0 = (int) Math.Round(sy * tex.Height);
++			int x1 = (int) Math.Round((sx + sw) * tex.Width), y1 = (int) Math.Round((sy + sh) * tex.Height);
++			ulong q = m.Query(x0, y0, x1, y1);
++			if (q == 0) return;
++			if ((q & (1UL << 62)) != 0) { a[2] += area; return; }
++			if ((q & (1UL << 63)) != 0 && color.A == 255) a[1] += area;
++			if (color.A == 255) a[3] += area * (((q >> 48) & 0xFFF) / 4095.0);
++			int rx0 = (int) (q & 0xFFF), ry0 = (int) ((q >> 12) & 0xFFF), rx1 = (int) ((q >> 24) & 0xFFF), ry1 = (int) ((q >> 36) & 0xFFF);
++			double keep = (double) (rx1 - rx0) * (ry1 - ry0) / ((double) (x1 - x0) * (y1 - y0));
++			a[2] += area * (1 - keep);
++		}
++		internal static void CM_SumTick()
++		{
++			if (CM_sumFrames == 0) return;
++			if (--CM_sumFrames > 0) return;
++			List<KeyValuePair<string, double[]>> l = new List<KeyValuePair<string, double[]>>(CM_sum);
++			l.Sort((x, y) => y.Value[0].CompareTo(x.Value[0]));
++			double t0 = 0, t1 = 0, t2 = 0;
++			foreach (var kv in l) { t0 += kv.Value[0]; t1 += kv.Value[1]; t2 += kv.Value[2]; }
++			FNALoggerEXT.LogInfo(string.Format("FILL per frame (30-frame mean, 1 screen = 522 kpx): total {0:F0} kpx, fully opaque sprites {1:F0} kpx, trimmable transparent margins {2:F0} kpx", t0 / 30000, t1 / 30000, t2 / 30000));
++			foreach (var kv in l)
++			{
++				if (kv.Value[0] / 30000 < 20) continue;
++				FNALoggerEXT.LogInfo(string.Format("FILL {0,-40} {1,6:F0} kpx  opaque {2,6:F0}  opaque-blocks {5,6:F0}  trimmable {3,6:F0}  sprites {4,5:F0}", kv.Key, kv.Value[0] / 30000, kv.Value[1] / 30000, kv.Value[2] / 30000, kv.Value[4] / 30, kv.Value[3] / 30000));
++			}
++			CM_sum.Clear();
++		}
++
++		/* CM-VITA: CM_FILL_CENSUS_AT=<s>: from that time, log the next 300 sprite batches with the screen area they
++		 * cover (fill rate is what the Vita GPU spends its time on), their texture and blend state. */
++		private static int CM_censusLeft = -1;
++		private static System.Diagnostics.Stopwatch CM_censusClock;
++		private static long CM_censusAtMs;
++		internal static void CM_CensusTick()
++		{
++			if (CM_censusLeft == -1)
++			{
++				string e = Environment.GetEnvironmentVariable("CM_FILL_CENSUS_AT");
++				CM_censusLeft = -2;
++				if (e != null)
++				{
++					CM_censusAtMs = long.Parse(e) * 1000;
++					CM_censusClock = System.Diagnostics.Stopwatch.StartNew();
++					CM_censusLeft = -3;
++				}
++			}
++			if (CM_censusLeft == -3 && CM_censusClock.ElapsedMilliseconds >= CM_censusAtMs)
++			{
++				CM_censusLeft = 0;
++				CM_sumFrames = 31;
++				FNALoggerEXT.LogInfo("CENSUS start");
++			}
++			CM_SumTick();
++		}
++		private unsafe void CM_Census(Texture2D tex, int start, int count)
++		{
++			double area = 0; int minA = 255;
++			float det = Math.Abs(transformMatrix.M11 * transformMatrix.M22 - transformMatrix.M12 * transformMatrix.M21);
++			fixed (VertexPositionColorTexture4* v = &vertexInfo[start])
++			{
++				for (int k = 0; k < count; k += 1)
++				{
++					VertexPositionColorTexture4* q = &v[k];
++					float ax = q->Position1.X - q->Position0.X, ay = q->Position1.Y - q->Position0.Y;
++					float bx = q->Position2.X - q->Position0.X, by = q->Position2.Y - q->Position0.Y;
++					area += Math.Abs(ax * by - ay * bx);
++					if (q->Color0.A < minA) minA = q->Color0.A;
++				}
++			}
++			area *= det;
++			RenderTargetBinding[] rts = GraphicsDevice.GetRenderTargets();
++			string rt = rts.Length > 0 ? ((rts[0].RenderTarget as Texture2D).Width + "x" + (rts[0].RenderTarget as Texture2D).Height) : "back";
++			BlendState b = blendState ?? BlendState.AlphaBlend;
++			string bl = b == BlendState.AlphaBlend ? "alpha" : b == BlendState.Additive ? "add" : b == BlendState.Opaque ? "opaque" : b == BlendState.NonPremultiplied ? "nonpremul" : ("custom:" + b.ColorSourceBlend + "/" + b.ColorDestinationBlend);
++			FNALoggerEXT.LogInfo(
++				"CENSUS rt=" + rt + " n=" + count + " kpx=" + ((int) (area / 1000)) +
++				" tex=" + tex.Width + "x" + tex.Height + " " + tex.Format + " name=" + (tex.Name ?? "?") +
++				" blend=" + bl + " minA=" + minA + (customEffect != null ? " fx" : "")
++			);
++			CM_censusLeft -= 1;
+ 		}
+ 
+ 		private unsafe int UpdateVertexBuffer(int start, int count)
+diff --git a/src/Graphics/Texture2D.cs b/src/Graphics/Texture2D.cs
+index 385c3fd..e427439 100644
+--- a/src/Graphics/Texture2D.cs
++++ b/src/Graphics/Texture2D.cs
+@@ -17,6 +17,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ {
+ 	public class Texture2D : Texture
+ 	{
++		internal CMAlphaMap CMAlpha; /* CM-VITA: see CMAlphaMap */
+ 		#region Public Properties
+ 
+ 		public int Width
+@@ -136,6 +137,8 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				LevelCount,
+ 				(byte) ((this is IRenderTarget) ? 1 : 0)
+ 			);
++			/* CM-VITA: texture-memory accounting (logged every 8 MiB) */
++			CMVitaTextureStats.Add(this, Width, Height, LevelCount, Format);
+ 		}
+ 
+ 		#endregion
+@@ -711,4 +714,27 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#endregion
+ 	}
++
++	internal static class CMVitaTextureStats
++	{
++		static long total, lastLogged;
++		static int count;
++		internal static void Add(Texture2D t, int w, int h, int levels, SurfaceFormat f)
++		{
++			long bytes = 0;
++			int lw = w, lh = h;
++			for (int i = 0; i < levels; i += 1)
++			{
++				bytes += (f == SurfaceFormat.Dxt1 || f == SurfaceFormat.Dxt3 || f == SurfaceFormat.Dxt5) ? Texture.CalculateDDSLevelSize(lw, lh, f) : (long) lw * lh * Texture.GetFormatSizeEXT(f);
++				lw = Math.Max(lw >> 1, 1); lh = Math.Max(lh >> 1, 1);
++			}
++			long now = System.Threading.Interlocked.Add(ref total, bytes);
++			System.Threading.Interlocked.Increment(ref count);
++			if (now - lastLogged >= 8L * 1024 * 1024)
++			{
++				lastLogged = now;
++				FNALoggerEXT.LogInfo("CM-VITA textures: " + count + " created, " + (now >> 20) + " MiB requested (last " + w + "x" + h + " " + f + ")");
++			}
++		}
++	}
+ }
+diff --git a/src/Input/GamePad.cs b/src/Input/GamePad.cs
+index b385981..360e1ad 100644
+--- a/src/Input/GamePad.cs
++++ b/src/Input/GamePad.cs
+@@ -63,18 +63,30 @@ namespace Microsoft.Xna.Framework.Input
+ 
+ 		public static GamePadState GetState(PlayerIndex playerIndex)
+ 		{
+-			return FNAPlatform.GetGamePadState(
+-				(int) playerIndex,
+-				GamePadDeadZone.IndependentAxes
+-			);
++			return GetState(playerIndex, GamePadDeadZone.IndependentAxes);
+ 		}
+ 
+ 		public static GamePadState GetState(PlayerIndex playerIndex, GamePadDeadZone deadZoneMode)
+ 		{
+-			return FNAPlatform.GetGamePadState(
++			GamePadState s = FNAPlatform.GetGamePadState(
+ 				(int) playerIndex,
+ 				deadZoneMode
+ 			);
++			if (CM_capture && s.IsConnected)
++			{
++				/* CM-VITA: an overlay (the achievements list) owns the controls; the game sees an idle pad */
++				return new GamePadState(new GamePadThumbSticks(), new GamePadTriggers(), new GamePadButtons(), new GamePadDPad());
++			}
++			return s;
++		}
++
++		private static volatile bool CM_capture;
++
++		/* CM-VITA: while captured, GetState reports connected pads with nothing pressed; GetRawStateEXT still sees input */
++		public static void SetInputCaptureEXT(bool captured) { CM_capture = captured; }
++		public static GamePadState GetRawStateEXT(PlayerIndex playerIndex)
++		{
++			return FNAPlatform.GetGamePadState((int) playerIndex, GamePadDeadZone.IndependentAxes);
+ 		}
+ 
+ 		public static bool SetVibration(PlayerIndex playerIndex, float leftMotor, float rightMotor)
+@@ -90,6 +102,40 @@ namespace Microsoft.Xna.Framework.Input
+ 
+ 		#region Public GamePad API, FNA Extensions
+ 
++		/* CM-VITA: LT/RT on the Vita come from touching the left/right half of the front screen (false) or of the
++		 * rear touch pad (true). The game's settings menu calls this. */
++		[System.Runtime.InteropServices.DllImport("SDL3", EntryPoint = "SDL_CM_SetTriggerTouchPort", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		private static extern void CM_SDL_SetTriggerTouchPort(int back);
++
++		public static void SetTriggerTouchRearEXT(bool rear)
++		{
++			try
++			{
++				CM_SDL_SetTriggerTouchPort(rear ? 1 : 0);
++			}
++			catch (Exception)
++			{
++				/* not on the Vita */
++			}
++		}
++
++		/* CM-VITA: L3/R3 (stick clicks) from the left/right half of the front screen (false) or rear touch pad
++		 * (true); on the surface that also has LT/RT, its bottom third. The game's settings menu calls this. */
++		[System.Runtime.InteropServices.DllImport("SDL3", EntryPoint = "SDL_CM_SetStickTouchPort", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
++		private static extern void CM_SDL_SetStickTouchPort(int back);
++
++		public static void SetStickTouchRearEXT(bool rear)
++		{
++			try
++			{
++				CM_SDL_SetStickTouchPort(rear ? 1 : 0);
++			}
++			catch (Exception)
++			{
++				/* not on the Vita */
++			}
++		}
++
+ 		public static string GetGUIDEXT(PlayerIndex playerIndex)
+ 		{
+ 			return FNAPlatform.GetGamePadGUID((int) playerIndex);

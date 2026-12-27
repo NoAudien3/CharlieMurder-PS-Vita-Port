@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>FNA.Steamworks</AssemblyName>
+    <RootNamespace>Microsoft.Xna.Framework</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <NoWarn>CS0067;CS0168;CS0169;CS0414;CS0649;CS0618</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(HOME)/src/FNA.Steamworks/src/**/*.cs" />
+    <Compile Include="OfflineSteamworks.cs" />
+    <Compile Include="LanNet.cs" />
+    <Compile Include="CMAchievements.cs" />
+    <Reference Include="FNA"><HintPath>$(HOME)/cmport/managed/fna/FNA.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>
