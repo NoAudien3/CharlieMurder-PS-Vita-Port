@@ -568,17 +568,28 @@ static unsigned env_uint (const char *name, unsigned def)
 static void grow_memory (void)
 {
 	/* DMR raises the MAIN budget up to 381 MiB; ask for the largest step that fits */
+	/* A call counts only if the free user memory really grew: an emulator (Vita3K) answers 0 without
+	 * growing anything, and looping on that hung the port at start-up. Never more than 384 MiB in all. */
 	static const unsigned steps_mib [] = { 64, 32, 16, 8, 4 };
 	unsigned total = 0;
-	for (unsigned i = 0; i < sizeof (steps_mib) / sizeof (steps_mib [0]); ++i) {
-		while (1) {
+	int faked = 0;
+	for (unsigned i = 0; i < sizeof (steps_mib) / sizeof (steps_mib [0]) && !faked; ++i) {
+		while (total + steps_mib [i] <= 384) {
+			SceKernelFreeMemorySizeInfo before = { .size = sizeof (before) }, after = { .size = sizeof (after) };
+			sceKernelGetFreeMemorySize (&before);
 			int r = sceAppMgrGrowMemory (steps_mib [i] * MiB, 1);
 			if (r < 0)
 				break;
+			sceKernelGetFreeMemorySize (&after);
+			if (after.size_user < before.size_user + (int) (steps_mib [i] * MiB / 2)) {
+				faked = 1;   /* reported success, nothing grew */
+				break;
+			}
 			total += steps_mib [i];
 		}
 	}
-	LOG ("H1 DMR grew the MAIN budget by %u MiB%s", total, total ? "" : " (DMR not loaded, or already at its limit)");
+	LOG ("H1 DMR grew the MAIN budget by %u MiB%s%s", total, total ? "" : " (DMR not loaded, or already at its limit)",
+	     faked ? " (sceAppMgrGrowMemory reports success without growing: emulator?)" : "");
 }
 
 /* ---------- clocks ---------- */
