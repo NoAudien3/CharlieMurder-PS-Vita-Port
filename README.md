@@ -92,7 +92,8 @@ load timings), `CM_SAMPLE_AT=n` (game-thread sampling profiler from second n), `
 
 ## License
 
-The port's own code is under the MIT license (`LICENSE`). The patches in `patches/` are under the
+The port's own code is under the GNU General Public License v3 (`LICENSE`), except
+`tools/xnbinfo/LzxDecoder.cs`, which keeps its own Ms-PL/LGPL license. The patches in `patches/` are under the
 licenses of the projects they change (Ms-PL for FNA, GPL v3 for vitaGL, zlib or MIT for the others);
 see `licenses/README.md`. Charlie Murder itself isn't in this repository and isn't covered by any of them.
 

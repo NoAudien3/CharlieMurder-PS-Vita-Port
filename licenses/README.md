@@ -1,4 +1,11 @@
-# Licenses of the patched projects
+# Licenses
+
+The port's own code (`vita/`, `addons/`, `tools/`, `scripts/`) is under the GNU GPL v3; see `LICENSE`
+in the repository root. The exception is `tools/xnbinfo/LzxDecoder.cs`, under its own Ms-PL/LGPL license
+(`tools/xnbinfo/lzxdecoder.LICENSE`). Charlie Murder itself is not part of this repository and is not
+covered by any of these licenses.
+
+## Licenses of the patched projects
 
 Each patch in `patches/` modifies an upstream project and is offered under that project's license.
 The full license texts are in this folder.
